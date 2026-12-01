@@ -243,6 +243,144 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
         self.assertFalse(stale_pp.exists())
         self.assertEqual(trust.check_principles_repo(root=str(legacy_repo), receipt={"receipts": []}), [])
 
+    def test_q43_hybrid_pq_signing_and_multi_algorithm_agility(self) -> None:
+        from unittest.mock import patch
+
+        import trust  # type: ignore[import-not-found]
+        import trust_core  # type: ignore[import-not-found]
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, ed448, mldsa, rsa, x25519
+
+        root = Path(self.tmp.name)
+        # 1. Multi-algorithm load_or_create_keypair + sign_receipt + trust.verify_signature
+        algs: list[tuple[str, object]] = [
+            ("ed448", ed448.Ed448PrivateKey.generate()),
+            ("ecdsa", ec.generate_private_key(ec.SECP256R1())),
+            ("mldsa65", mldsa.MLDSA65PrivateKey.generate()),
+        ]
+        for name, priv in algs:
+            sdir = root / f"alg-{name}"
+            sdir.mkdir()
+            (sdir / "signing_key.pem").write_bytes(
+                priv.private_bytes(  # type: ignore[attr-defined]
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                )
+            )
+            (sdir / "signing_pub.pem").write_bytes(b"\xff\xfe-corrupt")
+            loaded_priv, pub_pem, _kid = crypto.load_or_create_keypair(sdir)
+            self.assertIn("BEGIN PUBLIC KEY", (sdir / "signing_pub.pem").read_text("ascii"))
+            rec = crypto.sign_receipt(loaded_priv, {"id": f"rec-{name}", "k": "v", "sig": "stale", "pq_sig": "stale"})
+            self.assertNotIn("pq_sig", rec)
+            ok, err = trust.verify_signature(trust_core.canonical_payload(rec), rec["sig"], pub_pem)
+            self.assertTrue(ok, (name, err))
+
+        for bad_name, bad_priv in (
+            ("rsa", rsa.generate_private_key(public_exponent=65537, key_size=2048)),
+            ("x25519", x25519.X25519PrivateKey.generate()),
+        ):
+            bad_dir = root / f"alg-{bad_name}"
+            bad_dir.mkdir()
+            (bad_dir / "signing_key.pem").write_bytes(
+                bad_priv.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                )
+            )
+            with self.assertRaises(ValueError):
+                crypto.load_or_create_keypair(bad_dir)
+
+        # 2. Hybrid Ed25519 + ML-DSA-65: pq_signing_key.pem without signing_key.pem auto-creates Ed25519 + refreshes corrupt pq pub
+        pq_only_dir = root / "pq-only-init"
+        pq_only_dir.mkdir()
+        pq_extra = mldsa.MLDSA65PrivateKey.generate()
+        (pq_only_dir / "pq_signing_key.pem").write_bytes(
+            pq_extra.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        (pq_only_dir / "pq_signing_pub.pem").write_bytes(b"\xff\xfe-corrupt")
+        with patch.object(crypto, "mldsa", None), self.assertRaises(ValueError):
+            crypto.load_or_create_keypair(pq_only_dir)
+        hyb_priv, _hyb_pub, _hyb_kid = crypto.load_or_create_keypair(pq_only_dir)
+        self.assertIsInstance(hyb_priv, crypto.HybridSigningKey)
+        self.assertTrue((pq_only_dir / "signing_key.pem").is_file())
+        self.assertIn("BEGIN PUBLIC KEY", (pq_only_dir / "pq_signing_pub.pem").read_text("ascii"))
+
+        # 3. Hybrid Ed25519 + ML-DSA-65 ApproverStore + /pubkey + offline Einfacht verification
+        h_state = root / "hybrid-state"
+        trust.generate_keypair(str(h_state), pq=True)
+        if os.name == "posix":
+            self.assertEqual((h_state / "signing_key.pem").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((h_state / "pq_signing_key.pem").stat().st_mode & 0o777, 0o600)
+        h_pass = root / "hybrid.pass"
+        h_pass.write_text(f"owner:*:{crypto.hash_passphrase(self.owner_pw)}\n", encoding="utf-8")
+        h_store = ApproverStore(h_state, h_pass)
+        h_srv = create_server("127.0.0.1", 0, h_store)
+        h_url = f"http://127.0.0.1:{h_srv.server_address[1]}"
+        h_thread = threading.Thread(target=h_srv.serve_forever, daemon=True)
+        h_thread.start()
+        try:
+            with urllib.request.urlopen(h_url + "/pubkey", timeout=5) as r:
+                pk_info = json.loads(r.read().decode("utf-8"))
+            self.assertIn("public_key_pem", pk_info)
+            self.assertIn("pq_public_key_pem", pk_info)
+
+            repo_dir = root / "hybrid-repo"
+            (repo_dir / "reflect-local").mkdir(parents=True)
+            (repo_dir / "knobs.json").write_text("{}\n", encoding="utf-8")
+            new_sha = trust.sha256_file(str(repo_dir / "knobs.json"))
+            trust.write_anchors(str(repo_dir), {
+                "schema": 2, "repo": "org/hybrid",
+                "approver_pub": pk_info["public_key_pem"],
+                "pq_pub": pk_info["pq_public_key_pem"],
+                "lock_core": False, "revoked_ids": [], "suite_seq": 1,
+                "knobs_sha256": "NONE", "questions_dir": "questions",
+                "local_scripts": {}, "off_gates": [], "principles": {}, "questions": {},
+            })
+            sub = _post_json(h_url + "/requests", {
+                "repo": "org/hybrid", "action": "gate.off",
+                "target_path": "knobs.json", "prev_sha256": "NONE", "target_sha256": new_sha,
+            })
+            dec = _post_json(
+                h_url + "/api/decide",
+                {"req_id": sub["id"], "mode": "single"},
+                headers={"X-Approver-Pass": self.owner_pw},
+            )
+            rec = dec["receipt"]
+            self.assertIn("sig", rec)
+            self.assertIn("pq_sig", rec)
+            self.assertEqual(trust.check_knobs_anchor(root=str(repo_dir), receipt=rec), [])
+
+            no_pq = {k: v for k, v in rec.items() if k != "pq_sig"}
+            self.assertEqual(
+                [p.code for p in trust.check_knobs_anchor(root=str(repo_dir), receipt=no_pq)],
+                ["approval.signature_invalid"],
+            )
+            wrong_pq = crypto.sign_receipt(h_store.priv.primary, {k: v for k, v in rec.items() if k not in ("sig", "pq_sig")}, pq_priv=pq_extra)
+            self.assertEqual(
+                [p.code for p in trust.check_knobs_anchor(root=str(repo_dir), receipt=wrong_pq)],
+                ["approval.signature_invalid"],
+            )
+
+            # Backward-compatible: classical-only ANCHORS.json without pq_pub still verifies hybrid receipt
+            trust.write_anchors(str(repo_dir), {
+                "schema": 2, "repo": "org/hybrid",
+                "approver_pub": pk_info["public_key_pem"],
+                "lock_core": False, "revoked_ids": [], "suite_seq": 1,
+                "knobs_sha256": "NONE", "questions_dir": "questions",
+                "local_scripts": {}, "off_gates": [], "principles": {}, "questions": {},
+            })
+            self.assertEqual(trust.check_knobs_anchor(root=str(repo_dir), receipt=rec), [])
+        finally:
+            h_srv.shutdown()
+            h_srv.server_close()
+            h_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

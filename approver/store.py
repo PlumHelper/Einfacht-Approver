@@ -12,8 +12,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 from . import crypto
 
 _SCHEMA_SQL = """
@@ -127,10 +125,11 @@ class ApproverStore:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.chmod(0o700)
         self.db_path = self.state_dir / "approver.db"
-        self.priv: Ed25519PrivateKey
+        self.priv: Any
         self.pub_pem_str: str
         self.key_id: str
         self.priv, self.pub_pem_str, self.key_id = crypto.load_or_create_keypair(self.state_dir)
+        self.pq_pub_pem_str: str | None = getattr(self.priv, "pq_pub_pem", None)
         self._local = threading.local()
         self._conns: list[sqlite3.Connection] = []
         self._write_lock = threading.RLock()
@@ -196,6 +195,12 @@ class ApproverStore:
 
     def key_info(self) -> tuple[str, str]:
         return self.pub_pem_str, self.key_id
+
+    def pubkey_payload(self) -> dict[str, str]:
+        out = {"public_key_pem": self.pub_pem_str, "key_id": self.key_id}
+        if self.pq_pub_pem_str:
+            out["pq_public_key_pem"] = self.pq_pub_pem_str
+        return out
 
     def bind_keychain_many(self, approver: str, repos: list[str] | tuple[str, ...],
                            *, allowed_repos: frozenset[str] | None = None) -> list[str]:

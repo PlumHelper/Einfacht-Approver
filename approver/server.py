@@ -283,8 +283,7 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
             ident = self._current_identity()
             self._html(200, _render_dashboard(self.store, ident[1], ident[0]) if ident else _render_login())
         elif path == "/pubkey":
-            pub_pem, kid = self.store.key_info()
-            self._json(200, {"public_key_pem": pub_pem, "key_id": kid})
+            self._json(200, self.store.pubkey_payload())
         elif path == "/revocations":
             self._json(200, {"revoked": self.store.list_revocations()})
         elif path == "/receipts":
