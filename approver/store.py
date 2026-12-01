@@ -373,6 +373,35 @@ class ApproverStore:
             payload["delegation_id"] = delegation_id
         return crypto.sign_receipt(self.priv, payload)
 
+    @staticmethod
+    def _parse_suite_seq(raw_seq: Any) -> int | None:
+        if raw_seq is None:
+            return None
+        if isinstance(raw_seq, (bool, float)):
+            raise ValueError("invalid suite_seq")
+        return int(raw_seq)
+
+    @staticmethod
+    def _assert_suite_seq_monotonic(c: sqlite3.Connection, repo: str, suite_seq: int | None,
+                                    *, require_positive: bool) -> None:
+        if require_positive and (suite_seq is None or suite_seq <= 0):
+            raise SuiteSeqConflictError("suite_seq must be a positive integer")
+        seq = int(suite_seq or 0)
+        rel_row = c.execute("SELECT last_seq FROM suite_releases WHERE upstream_repo=?", (repo,)).fetchone()
+        if rel_row is not None and seq <= int(rel_row["last_seq"]):
+            raise SuiteSeqConflictError(f"suite_seq {seq} <= last_released_seq {rel_row['last_seq']}")
+
+    def _active_delegation(self, c: sqlite3.Connection, repo: str, action: str, now: int) -> sqlite3.Row | None:
+        if action == "suite.release":
+            return None
+        return c.execute(
+            """SELECT d.* FROM delegations d
+               WHERE d.repo=? AND d.action=? AND d.expires_at > ?
+                 AND d.id NOT IN (SELECT id FROM revocations)
+               ORDER BY d.expires_at DESC LIMIT 1""",
+            (repo, action, now),
+        ).fetchone()
+
     def submit_request(self, body: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         """Insert or deduplicate a request. Returns `(request_dict, is_new_pending)`."""
         repo = str(body.get("repo") or "").strip()
@@ -380,16 +409,7 @@ class ApproverStore:
         target_path = str(body.get("target_path") or "").strip()
         prev_sha = str(body.get("prev_sha256") or "NONE")
         target_sha = str(body.get("target_sha256") or "")
-        agent_id = str(body.get("agent_id") or "agent")
-        diff_summary = str(body.get("diff_summary") or "")[:16000]
-        target_content = str(body.get("target_content") or "")[:32000]
-        raw_seq = body.get("suite_seq")
-        if raw_seq is not None:
-            if isinstance(raw_seq, (bool, float)):
-                raise ValueError("invalid suite_seq")
-            suite_seq: int | None = int(raw_seq)
-        else:
-            suite_seq = None
+        suite_seq = self._parse_suite_seq(body.get("suite_seq"))
         now = int(time.time())
         key_fields = {
             "repo": repo, "action": action, "target_path": target_path,
@@ -400,40 +420,23 @@ class ApproverStore:
             reused = self._reuse_existing_in_tx(c, key_fields, suite_seq, now)
             if reused is not None:
                 return reused
-
             if action == "suite.release":
-                if suite_seq is None or suite_seq <= 0:
-                    raise SuiteSeqConflictError("suite_seq must be a positive integer")
-                rel_row = c.execute(
-                    "SELECT last_seq FROM suite_releases WHERE upstream_repo=?", (repo,),
-                ).fetchone()
-                if rel_row is not None and suite_seq <= int(rel_row["last_seq"]):
-                    raise SuiteSeqConflictError(
-                        f"suite_seq {suite_seq} <= last_released_seq {rel_row['last_seq']}"
-                    )
+                self._assert_suite_seq_monotonic(c, repo, suite_seq, require_positive=True)
 
             cnt_row = c.execute("SELECT last_seq FROM repo_counters WHERE repo=?", (repo,)).fetchone()
             next_num = (int(cnt_row["last_seq"]) if cnt_row else 0) + 1
             c.execute("INSERT OR REPLACE INTO repo_counters(repo, last_seq) VALUES(?,?)", (repo, next_num))
-            req_id = f"req-{uuid.uuid4().hex[:12]}"
-            display_id = f"{repo}#{next_num}"
+            req_id, display_id = f"req-{uuid.uuid4().hex[:12]}", f"{repo}#{next_num}"
 
             status, decided_by, decided_at, receipt = "pending", "", None, None
-            if action != "suite.release":
-                deleg = c.execute(
-                    """SELECT d.* FROM delegations d
-                       WHERE d.repo=? AND d.action=? AND d.expires_at > ?
-                         AND d.id NOT IN (SELECT id FROM revocations)
-                       ORDER BY d.expires_at DESC LIMIT 1""",
-                    (repo, action, now),
-                ).fetchone()
-                if deleg is not None:
-                    status, decided_by, decided_at = "approved_delegated", str(deleg["approver"]), now
-                    receipt = self._sign_req_receipt(
-                        {"id": req_id, "repo": repo, "action": action, "target_path": target_path,
-                         "prev_sha256": prev_sha, "target_sha256": target_sha, "suite_seq": suite_seq},
-                        decided_by=decided_by, delegation_id=str(deleg["id"]),
-                    )
+            deleg = self._active_delegation(c, repo, action, now)
+            if deleg is not None:
+                status, decided_by, decided_at = "approved_delegated", str(deleg["approver"]), now
+                receipt = self._sign_req_receipt(
+                    {"id": req_id, "repo": repo, "action": action, "target_path": target_path,
+                     "prev_sha256": prev_sha, "target_sha256": target_sha, "suite_seq": suite_seq},
+                    decided_by=decided_by, delegation_id=str(deleg["id"]),
+                )
 
             c.execute(
                 """INSERT INTO requests(
@@ -442,8 +445,9 @@ class ApproverStore:
                        suite_seq, status, deny_reason, decided_by, receipt_json,
                        created_at, decided_at
                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (req_id, display_id, repo, agent_id, action, target_path,
-                 prev_sha, target_sha, diff_summary, target_content,
+                (req_id, display_id, repo, str(body.get("agent_id") or "agent"), action, target_path,
+                 prev_sha, target_sha, str(body.get("diff_summary") or "")[:16000],
+                 str(body.get("target_content") or "")[:32000],
                  suite_seq, status, "", decided_by,
                  json.dumps(receipt) if receipt else None, now, decided_at),
             )
@@ -453,6 +457,20 @@ class ApproverStore:
             )
             row = c.execute("SELECT * FROM requests WHERE id=?", (req_id,)).fetchone()
             return self._row_to_dict(row), (status == "pending")
+
+    @staticmethod
+    def _receipt_body(rec: dict[str, Any]) -> dict[str, Any]:
+        return rec["payload"] if isinstance(rec.get("payload"), dict) else rec
+
+    def _is_receipt_live(self, rec: dict[str, Any], revoked: set[str], now: int,
+                         *, include_expired: bool = False) -> bool:
+        body = self._receipt_body(rec)
+        if str(body.get("id") or "") in revoked or str(body.get("delegation_id") or "") in revoked:
+            return False
+        if include_expired:
+            return True
+        exp_ts = self._parse_exp_ts(body.get("expires_at"))
+        return exp_ts is not None and exp_ts > now
 
     def _reuse_existing_in_tx(self, c: sqlite3.Connection, body: dict[str, str],
                               suite_seq: int | None, now: int) -> tuple[dict[str, Any], bool] | None:
@@ -472,12 +490,10 @@ class ApproverStore:
             return ex, False
         if ex["status"] in ("approved", "approved_delegated"):
             ex_rec = ex.get("receipt") or {}
-            exp_ts = self._parse_exp_ts(ex_rec.get("expires_at"))
-            is_rev = c.execute(
-                "SELECT 1 FROM revocations WHERE id IN (?,?)",
-                (str(ex_rec.get("id") or ""), str(ex_rec.get("delegation_id") or "")),
-            ).fetchone() is not None
-            if not is_rev and exp_ts is not None and exp_ts > now:
+            ex_body = self._receipt_body(ex_rec)
+            ids = (str(ex_body.get("id") or ""), str(ex_body.get("delegation_id") or ""))
+            rev = {str(r["id"]) for r in c.execute("SELECT id FROM revocations WHERE id IN (?,?)", ids).fetchall()}
+            if self._is_receipt_live(ex_rec, rev, now):
                 return ex, False
         return None
 
@@ -532,6 +548,38 @@ class ApproverStore:
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    @staticmethod
+    def _check_decide_auth(req: dict[str, Any], mode: str, approver: str,
+                           allowed_repos: frozenset[str]) -> None:
+        if not can_access_repo(allowed_repos, req["repo"]):
+            raise ForbiddenError(f"approver {approver!r} cannot access {req['repo']!r}")
+        if req["action"] == "suite.release" and "*" not in allowed_repos:
+            raise ForbiddenError("suite.release requires wildcard ownership")
+        if req["action"] == "suite.release" and mode == "delegate_30m":
+            raise ForbiddenError("suite.release cannot create delegations")
+
+    def _approve_one_in_tx(self, c: sqlite3.Connection, req: dict[str, Any], mode: str,
+                           *, approver: str, now: int) -> None:
+        if req["action"] == "suite.release":
+            seq = int(req.get("suite_seq") or 0)
+            self._assert_suite_seq_monotonic(c, req["repo"], seq, require_positive=False)
+            c.execute(
+                "INSERT OR REPLACE INTO suite_releases(upstream_repo, last_seq, tree_sha256, updated_at) VALUES(?,?,?,?)",
+                (req["repo"], seq, req["target_sha256"], now),
+            )
+        deleg_id = None
+        if mode == "delegate_30m":
+            deleg_id = f"del-{uuid.uuid4().hex[:10]}"
+            c.execute(
+                "INSERT INTO delegations(id, repo, action, approver, expires_at, created_at) VALUES(?,?,?,?,?,?)",
+                (deleg_id, req["repo"], req["action"], approver, now + 1800, now),
+            )
+        receipt = self._sign_req_receipt(req, decided_by=approver, delegation_id=deleg_id)
+        c.execute(
+            "UPDATE requests SET status='approved', decided_by=?, receipt_json=?, decided_at=? WHERE id=?",
+            (approver, json.dumps(receipt), now, req["id"]),
+        )
+
     def _decide_one_in_tx(self, c: sqlite3.Connection, req_id: str, mode: str, *, approver: str,
                           allowed_repos: frozenset[str], deny_reason: str, now: int) -> dict[str, Any] | None:
         if mode not in ("single", "delegate_30m", "deny"):
@@ -540,12 +588,7 @@ class ApproverStore:
         if row is None:
             return None
         req = self._row_to_dict(row)
-        if not can_access_repo(allowed_repos, req["repo"]):
-            raise ForbiddenError(f"approver {approver!r} cannot access {req['repo']!r}")
-        if req["action"] == "suite.release" and "*" not in allowed_repos:
-            raise ForbiddenError("suite.release requires wildcard ownership")
-        if req["action"] == "suite.release" and mode == "delegate_30m":
-            raise ForbiddenError("suite.release cannot create delegations")
+        self._check_decide_auth(req, mode, approver, allowed_repos)
         if req["status"] != "pending":
             return req
 
@@ -555,39 +598,12 @@ class ApproverStore:
                 (deny_reason.strip() or "denied by approver", approver, now, req_id),
             )
         else:
-            if req["action"] == "suite.release":
-                seq = int(req.get("suite_seq") or 0)
-                rel_row = c.execute(
-                    "SELECT last_seq FROM suite_releases WHERE upstream_repo=?",
-                    (req["repo"],),
-                ).fetchone()
-                if rel_row is not None and seq <= int(rel_row["last_seq"]):
-                    raise SuiteSeqConflictError(
-                        f"suite_seq {seq} <= last_released_seq {rel_row['last_seq']}"
-                    )
-                c.execute(
-                    "INSERT OR REPLACE INTO suite_releases(upstream_repo, last_seq, tree_sha256, updated_at) VALUES(?,?,?,?)",
-                    (req["repo"], seq, req["target_sha256"], now),
-                )
-            deleg_id = None
-            if mode == "delegate_30m":
-                deleg_id = f"del-{uuid.uuid4().hex[:10]}"
-                c.execute(
-                    "INSERT INTO delegations(id, repo, action, approver, expires_at, created_at) VALUES(?,?,?,?,?,?)",
-                    (deleg_id, req["repo"], req["action"], approver, now + 1800, now),
-                )
-            receipt = self._sign_req_receipt(req, decided_by=approver, delegation_id=deleg_id)
-            c.execute(
-                "UPDATE requests SET status='approved', decided_by=?, receipt_json=?, decided_at=? WHERE id=?",
-                (approver, json.dumps(receipt), now, req_id),
-            )
+            self._approve_one_in_tx(c, req, mode, approver=approver, now=now)
         updated = c.execute("SELECT * FROM requests WHERE id=?", (req_id,)).fetchone()
         return self._row_to_dict(updated)
 
     def decide_request(self, req_id: str, mode: str, *, approver: str,
                        allowed_repos: frozenset[str], deny_reason: str = "") -> dict[str, Any] | None:
-        if mode not in ("single", "delegate_30m", "deny"):
-            raise ValueError(f"invalid decide mode: {mode!r}")
         now = int(time.time())
         with self._tx() as c:
             return self._decide_one_in_tx(
@@ -687,6 +703,16 @@ class ApproverStore:
                     return None
         return None
 
+    def _parse_live_receipt(self, raw_json: str, revoked: set[str], now: int,
+                            *, include_expired: bool) -> dict[str, Any] | None:
+        try:
+            rec = json.loads(raw_json)
+        except ValueError:
+            return None
+        if not isinstance(rec, dict):
+            return None
+        return rec if self._is_receipt_live(rec, revoked, now, include_expired=include_expired) else None
+
     def list_approved_receipts(self, repo: str, *, include_expired: bool = False,
                                limit: int = 200) -> list[dict[str, Any]]:
         """Read-only fetch of active non-revoked receipts for `repo` (newest per transition)."""
@@ -709,19 +735,9 @@ class ApproverStore:
             )
             if key in seen:
                 continue
-            try:
-                rec = json.loads(str(r["receipt_json"]))
-            except ValueError:
+            rec = self._parse_live_receipt(str(r["receipt_json"]), revoked, now, include_expired=include_expired)
+            if rec is None:
                 continue
-            if not isinstance(rec, dict):
-                continue
-            body = rec["payload"] if isinstance(rec.get("payload"), dict) else rec
-            if str(body.get("id") or "") in revoked or str(body.get("delegation_id") or "") in revoked:
-                continue
-            if not include_expired:
-                exp_ts = self._parse_exp_ts(body.get("expires_at"))
-                if exp_ts is None or exp_ts <= now:
-                    continue
             seen.add(key)
             out.append(rec)
             if len(out) >= limit:

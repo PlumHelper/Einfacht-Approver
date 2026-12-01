@@ -10,7 +10,7 @@ import ssl
 import urllib.parse
 from typing import Any
 
-from .store import ApproverStore, ForbiddenError, SuiteSeqConflictError
+from .store import ApproverStore, ForbiddenError, SuiteSeqConflictError, can_access_repo
 
 
 def _render_login(error: str = "") -> str:
@@ -179,305 +179,335 @@ def _render_dashboard(store: ApproverStore, allowed_repos: frozenset[str], appro
     )
 
 
-def make_handler(store: ApproverStore, *, is_tls: bool = False) -> type[http.server.BaseHTTPRequestHandler]:
-    class Handler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+class _ApproverHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    store: ApproverStore
+    is_tls: bool = False
 
-        def log_message(self, format: str, *args: Any) -> None:
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        finally:
+            self.store.close_thread_conn()
+
+    def _json(self, code: int, obj: Any) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _html(self, code: int, body_str: str, cookie: str | None = None) -> None:
+        body = body_str.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cache-Control", "no-store")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _redirect(self, location: str, cookie: str | None = None) -> None:
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+
+    def _session_id(self) -> str | None:
+        raw = self.headers.get("Cookie", "")
+        c = http.cookies.SimpleCookie()
+        try:
+            c.load(raw)
+        except http.cookies.CookieError:
+            return None
+        return c["approver_sess"].value if "approver_sess" in c else None
+
+    def _current_identity(self) -> tuple[str, frozenset[str]] | None:
+        auth = self.headers.get("Authorization") or ""
+        if auth.startswith("Bearer "):
+            ident = self.store.bearer_identity(auth[7:].strip())
+            if ident:
+                return ident
+        pw = (self.headers.get("X-Approver-Pass") or "").strip()
+        if pw:
+            ident = self.store.verify_approver(pw) or self.store.bearer_identity(pw)
+            if ident:
+                return ident
+        return self.store.session_identity(self._session_id())
+
+    def _require_auth(self, *, wildcard_only: bool = False) -> tuple[str, frozenset[str]] | None:
+        ident = self._current_identity()
+        if not ident or (wildcard_only and "*" not in ident[1]):
+            self._json(403, {"error": "forbidden"})
+            return None
+        return ident
+
+    def _get_request_item(self, key: str) -> None:
+        ident = self._require_auth()
+        if not ident:
             return
+        req = self.store.get_request(key)
+        if not req:
+            self._json(404, {"error": "not_found"})
+            return
+        if not can_access_repo(ident[1], req["repo"]):
+            self._json(403, {"error": "forbidden"})
+            return
+        self._json(200, req)
 
-        def finish(self) -> None:
-            try:
-                super().finish()
-            finally:
-                store.close_thread_conn()
+    def _get_api_list(self, path: str, qs: dict[str, list[str]]) -> None:
+        ident = self._require_auth()
+        if not ident:
+            return
+        if path == "/api/delegations":
+            delegs, rev = self.store.list_delegations(ident[1])
+            self._json(200, {"approver": ident[0], "allowed_repos": sorted(ident[1]), "delegations": delegs, "revoked": rev})
+            return
+        status = qs.get("status", ["pending" if path == "/api/pending" else ""])[0] or None
+        items = self.store.list_requests(ident[1], status=status)
+        self._json(200, {"approver": ident[0], "allowed_repos": sorted(ident[1]), "requests": items, "pending": items})
 
-        def _json(self, code: int, obj: Any) -> None:
-            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def _html(self, code: int, body_str: str, cookie: str | None = None) -> None:
-            body = body_str.encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Cache-Control", "no-store")
-            if cookie:
-                self.send_header("Set-Cookie", cookie)
-            self.end_headers()
-            self.wfile.write(body)
-
-        def _redirect(self, location: str, cookie: str | None = None) -> None:
-            self.send_response(303)
-            self.send_header("Location", location)
-            self.send_header("Content-Length", "0")
-            if cookie:
-                self.send_header("Set-Cookie", cookie)
-            self.end_headers()
-
-        def _session_id(self) -> str | None:
-            raw = self.headers.get("Cookie", "")
-            c = http.cookies.SimpleCookie()
-            try:
-                c.load(raw)
-            except http.cookies.CookieError:
-                return None
-            return c["approver_sess"].value if "approver_sess" in c else None
-
-        def _current_identity(self) -> tuple[str, frozenset[str]] | None:
-            auth = self.headers.get("Authorization") or ""
-            if auth.startswith("Bearer "):
-                ident = store.bearer_identity(auth[7:].strip())
-                if ident:
-                    return ident
-            pw = (self.headers.get("X-Approver-Pass") or "").strip()
-            if pw:
-                ident = store.verify_approver(pw) or store.bearer_identity(pw)
-                if ident:
-                    return ident
-            return store.session_identity(self._session_id())
-
-        def _require_auth(self, *, wildcard_only: bool = False) -> tuple[str, frozenset[str]] | None:
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path, qs = parsed.path, urllib.parse.parse_qs(parsed.query)
+        if path == "/":
             ident = self._current_identity()
-            if not ident or (wildcard_only and "*" not in ident[1]):
-                self._json(403, {"error": "forbidden"})
-                return None
-            return ident
-
-        def do_GET(self) -> None:
-            parsed = urllib.parse.urlparse(self.path)
-            path, qs = parsed.path, urllib.parse.parse_qs(parsed.query)
-            if path == "/":
-                ident = self._current_identity()
-                self._html(200, _render_dashboard(store, ident[1], ident[0]) if ident else _render_login())
+            self._html(200, _render_dashboard(self.store, ident[1], ident[0]) if ident else _render_login())
+        elif path == "/pubkey":
+            pub_pem, kid = self.store.key_info()
+            self._json(200, {"public_key_pem": pub_pem, "key_id": kid})
+        elif path == "/revocations":
+            self._json(200, {"revoked": self.store.list_revocations()})
+        elif path == "/receipts":
+            repo_name = (qs.get("repo", [""])[0] or "").strip()
+            if not repo_name:
+                self._json(400, {"error": "missing_repo"})
                 return
-            if path == "/pubkey":
-                pub_pem, kid = store.key_info()
-                self._json(200, {"public_key_pem": pub_pem, "key_id": kid})
-                return
-            if path == "/revocations":
-                self._json(200, {"revoked": store.list_revocations()})
-                return
-            if path == "/receipts":
-                repo_name = (qs.get("repo", [""])[0] or "").strip()
-                if not repo_name:
-                    self._json(400, {"error": "missing_repo"})
-                    return
-                self._json(200, {"repo": repo_name, "receipts": store.list_approved_receipts(repo_name)})
-                return
-            if path.startswith("/requests/"):
-                key = urllib.parse.unquote(path.split("/", 2)[2])
-                req = store.get_request(key)
-                self._json(200 if req else 404, req or {"error": "not_found"})
-                return
-            if path in ("/api/requests", "/api/pending", "/api/delegations"):
-                ident = self._require_auth()
-                if not ident:
-                    return
-                if path == "/api/delegations":
-                    delegs, rev = store.list_delegations(ident[1])
-                    self._json(200, {"approver": ident[0], "allowed_repos": sorted(ident[1]), "delegations": delegs, "revoked": rev})
-                    return
-                status = qs.get("status", ["pending" if path == "/api/pending" else ""])[0] or None
-                items = store.list_requests(ident[1], status=status)
-                self._json(200, {"approver": ident[0], "allowed_repos": sorted(ident[1]), "requests": items, "pending": items})
-                return
+            self._json(200, {"repo": repo_name, "receipts": self.store.list_approved_receipts(repo_name)})
+        elif path.startswith("/requests/"):
+            self._get_request_item(urllib.parse.unquote(path.split("/", 2)[2]))
+        elif path in ("/api/requests", "/api/pending", "/api/delegations"):
+            self._get_api_list(path, qs)
+        else:
             self._json(404, {"error": "not_found"})
 
-        def _read_body(self) -> str | None:
-            if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
-                self._json(411, {"error": "chunked_unsupported"})
-                return None
-            raw_len = self.headers.get("Content-Length", "0") or "0"
+    def _read_body(self) -> str | None:
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            self._json(411, {"error": "chunked_unsupported"})
+            return None
+        raw_len = self.headers.get("Content-Length", "0") or "0"
+        try:
+            n = int(raw_len)
+        except ValueError:
+            self._json(400, {"error": "bad_content_length"})
+            return None
+        if n < 0:
+            self._json(400, {"error": "bad_content_length"})
+            return None
+        if n > 1_048_576:
+            self._json(413, {"error": "payload_too_large"})
+            return None
+        return self.rfile.read(n).decode("utf-8", errors="replace") if n > 0 else ""
+
+    def _parse_json_or_form(self, raw: str) -> dict[str, Any]:
+        ctype = self.headers.get("Content-Type", "")
+        if "application/json" in ctype:
             try:
-                n = int(raw_len)
+                data = json.loads(raw or "{}")
+                return data if isinstance(data, dict) else {}
             except ValueError:
-                self._json(400, {"error": "bad_content_length"})
-                return None
-            if n < 0:
-                self._json(400, {"error": "bad_content_length"})
-                return None
-            if n > 1_048_576:
-                self._json(413, {"error": "payload_too_large"})
-                return None
-            return self.rfile.read(n).decode("utf-8", errors="replace") if n > 0 else ""
+                return {}
+        parsed = urllib.parse.parse_qs(raw)
+        return {k: v[0] for k, v in parsed.items() if v}
 
-        def _parse_json_or_form(self, raw: str) -> dict[str, Any]:
-            ctype = self.headers.get("Content-Type", "")
-            if "application/json" in ctype:
-                try:
-                    data = json.loads(raw or "{}")
-                    return data if isinstance(data, dict) else {}
-                except ValueError:
-                    return {}
-            parsed = urllib.parse.parse_qs(raw)
-            return {k: v[0] for k, v in parsed.items() if v}
+    def _post_submit(self, raw: str) -> None:
+        try:
+            body = json.loads(raw or "{}")
+        except ValueError:
+            self._json(400, {"error": "bad_json"})
+            return
+        if not isinstance(body, dict) or not all(str(body.get(k) or "").strip() for k in ("repo", "action", "target_path", "target_sha256")):
+            self._json(400, {"error": "missing_fields"})
+            return
+        try:
+            req, is_new = self.store.submit_request(body)
+        except ValueError as exc:
+            self._json(400, {"error": "bad_request", "detail": str(exc)})
+            return
+        except SuiteSeqConflictError as exc:
+            self._json(409, {"error": "suite_seq_conflict", "detail": str(exc)})
+            return
+        self._json(201 if is_new else 200, req)
 
-        def _post_submit(self, raw: str) -> None:
-            try:
-                body = json.loads(raw or "{}")
-            except ValueError:
-                self._json(400, {"error": "bad_json"})
+    def _post_login(self, raw: str) -> None:
+        data = self._parse_json_or_form(raw)
+        secret_val = str(data.get("passphrase") or "").strip()
+        pw_ident = self.store.verify_approver(secret_val)
+        if pw_ident:
+            tok = self.store.create_session(pw_ident[0], pw_ident[1])
+        else:
+            tok_ident = self.store.bearer_identity(secret_val)
+            if not tok_ident:
+                self._html(401, _render_login("Invalid passphrase"))
                 return
-            if not isinstance(body, dict) or not all(str(body.get(k) or "").strip() for k in ("repo", "action", "target_path", "target_sha256")):
-                self._json(400, {"error": "missing_fields"})
-                return
-            try:
-                req, is_new = store.submit_request(body)
-            except ValueError as exc:
-                self._json(400, {"error": "bad_request", "detail": str(exc)})
-                return
-            except SuiteSeqConflictError as exc:
-                self._json(409, {"error": "suite_seq_conflict", "detail": str(exc)})
-                return
-            self._json(201 if is_new else 200, req)
+            tok = self.store.create_session(tok_ident[0], frozenset())
+        sec = "; Secure" if self.is_tls else ""
+        self._redirect("/", cookie=f"approver_sess={tok}; HttpOnly; SameSite=Lax; Path=/{sec}")
 
-        def _post_login(self, raw: str) -> None:
-            data = self._parse_json_or_form(raw)
-            secret_val = str(data.get("passphrase") or "").strip()
-            pw_ident = store.verify_approver(secret_val)
-            if pw_ident:
-                tok = store.create_session(pw_ident[0], pw_ident[1])
-            else:
-                tok_ident = store.bearer_identity(secret_val)
-                if not tok_ident:
-                    self._html(401, _render_login("Invalid passphrase"))
-                    return
-                tok = store.create_session(tok_ident[0], frozenset())
-            sec = "; Secure" if is_tls else ""
-            self._redirect("/", cookie=f"approver_sess={tok}; HttpOnly; SameSite=Lax; Path=/{sec}")
+    def _post_logout(self) -> None:
+        sess_tok = self._session_id()
+        if sess_tok:
+            self.store.delete_session(sess_tok)
+        sec = "; Secure" if self.is_tls else ""
+        self._redirect("/", cookie=f"approver_sess=; Max-Age=0; Path=/{sec}")
 
-        def _post_keychain(self, path: str, raw: str) -> None:
-            ident = self._require_auth(wildcard_only=True)
-            if not ident:
-                return
-            data = self._parse_json_or_form(raw)
-            ap_name = str(data.get("approver") or "").strip()
-            if path in ("/api/keychain/unbind", "/keychain/unbind"):
-                repo_name = str(data.get("repo") or "").strip()
-                if not ap_name or not repo_name:
-                    self._json(400, {"error": "missing_fields"})
-                    return
-                store.unbind_keychain(ap_name, repo_name, allowed_repos=ident[1])
-                if path == "/keychain/unbind":
-                    self._redirect("/")
-                else:
-                    self._json(200, {"approver": ap_name, "repo": repo_name, "unbound": True})
-                return
-            repos_list = _parse_repos_field(data.get("repos") if data.get("repos") is not None else data.get("repo"))
-            if not ap_name or (not repos_list and not data.get("issue_token")):
-                self._json(400, {"error": "missing_fields"})
-                return
-            bound = store.bind_keychain_many(ap_name, repos_list, allowed_repos=ident[1])
-            issued_tok = store.issue_thread_token(ap_name, allowed_repos=ident[1]) if data.get("issue_token") else None
-            if path == "/keychain":
-                msg = f"Bound <code>{html.escape(ap_name)}</code> → <code>{html.escape(', '.join(bound or ['(unchanged)']))}</code>"
-                if issued_tok:
-                    msg += f"<br>Token (copy into <code>request_secret</code>): <code>{html.escape(issued_tok)}</code>"
-                self._html(200, _render_dashboard(store, ident[1], ident[0], banner=msg))
-                return
-            out: dict[str, Any] = {"approver": ap_name, "repos": bound, "bound": True}
+    def _post_keychain_unbind(self, path: str, data: dict[str, Any], ap_name: str,
+                              allowed_repos: frozenset[str]) -> None:
+        repo_name = str(data.get("repo") or "").strip()
+        if not ap_name or not repo_name:
+            self._json(400, {"error": "missing_fields"})
+            return
+        self.store.unbind_keychain(ap_name, repo_name, allowed_repos=allowed_repos)
+        if path == "/keychain/unbind":
+            self._redirect("/")
+        else:
+            self._json(200, {"approver": ap_name, "repo": repo_name, "unbound": True})
+
+    def _post_keychain(self, path: str, raw: str) -> None:
+        ident = self._require_auth(wildcard_only=True)
+        if not ident:
+            return
+        data = self._parse_json_or_form(raw)
+        ap_name = str(data.get("approver") or "").strip()
+        if path in ("/api/keychain/unbind", "/keychain/unbind"):
+            self._post_keychain_unbind(path, data, ap_name, ident[1])
+            return
+        repos_list = _parse_repos_field(data.get("repos") if data.get("repos") is not None else data.get("repo"))
+        if not ap_name or (not repos_list and not data.get("issue_token")):
+            self._json(400, {"error": "missing_fields"})
+            return
+        bound = self.store.bind_keychain_many(ap_name, repos_list, allowed_repos=ident[1])
+        issued_tok = self.store.issue_thread_token(ap_name, allowed_repos=ident[1]) if data.get("issue_token") else None
+        if path == "/keychain":
+            msg = f"Bound <code>{html.escape(ap_name)}</code> → <code>{html.escape(', '.join(bound or ['(unchanged)']))}</code>"
             if issued_tok:
-                out["token"] = issued_tok
-            self._json(200, out)
+                msg += f"<br>Token (copy into <code>request_secret</code>): <code>{html.escape(issued_tok)}</code>"
+            self._html(200, _render_dashboard(self.store, ident[1], ident[0], banner=msg))
+            return
+        out: dict[str, Any] = {"approver": ap_name, "repos": bound, "bound": True}
+        if issued_tok:
+            out["token"] = issued_tok
+        self._json(200, out)
 
-        def _post_decide_or_withdraw(self, path: str, raw: str) -> None:
-            ident = self._require_auth()
-            if not ident:
+    def _apply_decide_or_withdraw(self, path: str, data: dict[str, Any],
+                                  ident: tuple[str, frozenset[str]]) -> None:
+        if path == "/api/decide-batch":
+            decisions = data.get("decisions")
+            if not isinstance(decisions, list):
+                self._json(400, {"error": "bad_request", "detail": "decisions must be a list"})
                 return
-            data = self._parse_json_or_form(raw)
-            try:
-                if path == "/api/decide-batch":
-                    decisions = data.get("decisions")
-                    if not isinstance(decisions, list):
-                        self._json(400, {"error": "bad_request", "detail": "decisions must be a list"})
-                        return
-                    self._json(200, {"results": store.decide_batch(decisions, approver=ident[0], allowed_repos=ident[1])})
-                    return
-                req_id = str(data.get("req_id") or "").strip()
-                if not req_id:
-                    self._json(400, {"error": "missing_req_id"})
-                    return
-                if path == "/api/withdraw":
-                    updated = store.withdraw_request(req_id, actor=ident[0], allowed_repos=ident[1],
-                                                     reason=str(data.get("reason") or ""))
-                else:
-                    raw_mode = data.get("mode")
-                    mode = "single" if raw_mode is None else str(raw_mode)
-                    updated = store.decide_request(
-                        req_id, mode,
-                        approver=ident[0], allowed_repos=ident[1], deny_reason=str(data.get("deny_reason") or ""))
-                if updated is None:
-                    self._json(404, {"error": "not_found"})
-                    return
-                self._redirect("/") if path == "/approve" else self._json(200, updated)
-            except ValueError as exc:
-                err_code = "bad_mode" if path in ("/api/decide", "/approve") else "bad_request"
-                self._json(400, {"error": err_code, "detail": str(exc)})
-            except ForbiddenError as exc:
-                self._json(403, {"error": "forbidden", "detail": str(exc)})
-            except SuiteSeqConflictError as exc:
-                self._json(409, {"error": "suite_seq_conflict", "detail": str(exc)})
-            except KeyError:
-                self._json(404, {"error": "not_found"})
+            self._json(200, {"results": self.store.decide_batch(decisions, approver=ident[0], allowed_repos=ident[1])})
+            return
+        req_id = str(data.get("req_id") or "").strip()
+        if not req_id:
+            self._json(400, {"error": "missing_req_id"})
+            return
+        if path == "/api/withdraw":
+            updated = self.store.withdraw_request(req_id, actor=ident[0], allowed_repos=ident[1],
+                                                  reason=str(data.get("reason") or ""))
+        else:
+            raw_mode = data.get("mode")
+            mode = "single" if raw_mode is None else str(raw_mode)
+            updated = self.store.decide_request(
+                req_id, mode, approver=ident[0], allowed_repos=ident[1],
+                deny_reason=str(data.get("deny_reason") or ""))
+        if updated is None:
+            self._json(404, {"error": "not_found"})
+            return
+        self._redirect("/") if path == "/approve" else self._json(200, updated)
 
-        def _csrf_ok(self, path: str) -> bool:
-            if path == "/login" or self.headers.get("Authorization") or (self.headers.get("X-Approver-Pass") or "").strip():
-                return True
-            if not self._session_id():
-                return True
-            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-            if sfs in ("cross-site", "same-site"):
-                return False
-            origin = (self.headers.get("Origin") or "").strip()
-            host = (self.headers.get("Host") or "").strip().lower()
-            return not origin or (bool(host) and urllib.parse.urlparse(origin).netloc.lower() == host)
+    def _post_decide_or_withdraw(self, path: str, raw: str) -> None:
+        ident = self._require_auth()
+        if not ident:
+            return
+        data = self._parse_json_or_form(raw)
+        try:
+            self._apply_decide_or_withdraw(path, data, ident)
+        except ValueError as exc:
+            err_code = "bad_mode" if path in ("/api/decide", "/approve") else "bad_request"
+            self._json(400, {"error": err_code, "detail": str(exc)})
+        except ForbiddenError as exc:
+            self._json(403, {"error": "forbidden", "detail": str(exc)})
+        except SuiteSeqConflictError as exc:
+            self._json(409, {"error": "suite_seq_conflict", "detail": str(exc)})
+        except KeyError:
+            self._json(404, {"error": "not_found"})
 
-        def do_POST(self) -> None:
-            path = urllib.parse.urlparse(self.path).path
-            if not self._csrf_ok(path):
-                self._json(403, {"error": "csrf_rejected"})
-                return
-            raw = self._read_body()
-            if raw is None:
-                return
-            if path == "/requests":
-                self._post_submit(raw)
-            elif path == "/login":
-                self._post_login(raw)
-            elif path == "/logout":
-                sess_tok = self._session_id()
-                if sess_tok:
-                    store.delete_session(sess_tok)
-                sec = "; Secure" if is_tls else ""
-                self._redirect("/", cookie=f"approver_sess=; Max-Age=0; Path=/{sec}")
-            elif path in ("/api/keychain/bind", "/keychain", "/api/keychain/unbind", "/keychain/unbind"):
-                self._post_keychain(path, raw)
-            elif path in ("/api/decide", "/approve", "/api/decide-batch", "/api/withdraw"):
-                self._post_decide_or_withdraw(path, raw)
-            elif path in ("/api/revoke", "/revoke"):
-                ident = self._require_auth()
-                if not ident:
-                    return
-                target_id = str(self._parse_json_or_form(raw).get("id") or "").strip()
-                if not target_id:
-                    self._json(400, {"error": "missing_id"})
-                    return
-                try:
-                    store.revoke_id(target_id, allowed_repos=ident[1])
-                except ForbiddenError as exc:
-                    self._json(403, {"error": "forbidden", "detail": str(exc)})
-                    return
-                self._redirect("/") if path == "/revoke" else self._json(200, {"revoked": target_id})
-            else:
-                self._json(404, {"error": "not_found"})
+    def _post_revoke(self, path: str, raw: str) -> None:
+        ident = self._require_auth()
+        if not ident:
+            return
+        target_id = str(self._parse_json_or_form(raw).get("id") or "").strip()
+        if not target_id:
+            self._json(400, {"error": "missing_id"})
+            return
+        try:
+            self.store.revoke_id(target_id, allowed_repos=ident[1])
+        except ForbiddenError as exc:
+            self._json(403, {"error": "forbidden", "detail": str(exc)})
+            return
+        self._redirect("/") if path == "/revoke" else self._json(200, {"revoked": target_id})
 
-    return Handler
+    def _csrf_ok(self, path: str) -> bool:
+        if path == "/login" or self.headers.get("Authorization") or (self.headers.get("X-Approver-Pass") or "").strip():
+            return True
+        if not self._session_id():
+            return True
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs in ("cross-site", "same-site"):
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        host = (self.headers.get("Host") or "").strip().lower()
+        return not origin or (bool(host) and urllib.parse.urlparse(origin).netloc.lower() == host)
+
+    def do_POST(self) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        if not self._csrf_ok(path):
+            self._json(403, {"error": "csrf_rejected"})
+            return
+        raw = self._read_body()
+        if raw is None:
+            return
+        if path == "/logout":
+            self._post_logout()
+            return
+        if path in ("/requests", "/login"):
+            self._post_submit(raw) if path == "/requests" else self._post_login(raw)
+        elif path in ("/api/keychain/bind", "/keychain", "/api/keychain/unbind", "/keychain/unbind"):
+            self._post_keychain(path, raw)
+        elif path in ("/api/decide", "/approve", "/api/decide-batch", "/api/withdraw"):
+            self._post_decide_or_withdraw(path, raw)
+        elif path in ("/api/revoke", "/revoke"):
+            self._post_revoke(path, raw)
+        else:
+            self._json(404, {"error": "not_found"})
+
+
+def make_handler(store: ApproverStore, *, is_tls: bool = False) -> type[http.server.BaseHTTPRequestHandler]:
+    class _BoundHandler(_ApproverHandler):
+        pass
+
+    _BoundHandler.store = store
+    _BoundHandler.is_tls = is_tls
+    return _BoundHandler
 
 
 class _TLSThreadingHTTPServer(http.server.ThreadingHTTPServer):

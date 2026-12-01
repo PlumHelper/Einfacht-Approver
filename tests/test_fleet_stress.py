@@ -403,7 +403,10 @@ class FleetStressTests(unittest.TestCase):
             body={"req_id": req["id"], "mode": "bogus_mode"},
         )
         self.assertEqual(c_bad_mode, 400)
-        _, polled = _http(self.base_url + f"/requests/{req['id']}")
+        _, polled = _http(
+            self.base_url + f"/requests/{req['id']}",
+            headers={"X-Approver-Pass": self.passes["owner"][0]},
+        )
         self.assertEqual(polled["status"], "pending")
 
         # 2. Non-integer suite_seq must return 400

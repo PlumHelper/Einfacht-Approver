@@ -73,7 +73,7 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         _, pending = _http(self.url + "/api/pending", headers=hdr_a)
         self.assertEqual([x["id"] for x in pending["requests"]], [r3["id"]])
 
-        _, r2_after = _http(self.url + f"/requests/{r2['id']}")
+        _, r2_after = _http(self.url + f"/requests/{r2['id']}", headers=hdr_a)
         self.assertEqual(r2_after["status"], "superseded")
         self.assertIn(r3["display_id"], r2_after["deny_reason"])
 
@@ -105,7 +105,7 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
             "decisions": [{"req_id": a1["id"], "mode": "single"}, {"req_id": b1["id"], "mode": "single"}],
         })
         self.assertEqual(c_mix, 403)
-        self.assertEqual(_http(self.url + f"/requests/{a1['id']}")[1]["status"], "pending")
+        self.assertEqual(_http(self.url + f"/requests/{a1['id']}", headers=hdr_a)[1]["status"], "pending")
 
         # Homogeneous batch for repo-a commits atomically
         c_ok, res = _http(self.url + "/api/decide-batch", method="POST", headers=hdr_a, body={
@@ -168,7 +168,7 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
             ],
         })
         self.assertEqual(c_bad, 400)
-        self.assertEqual(_http(self.url + f"/requests/{r1['id']}")[1]["status"], "pending")
+        self.assertEqual(_http(self.url + f"/requests/{r1['id']}", headers=hdr_a)[1]["status"], "pending")
         _, del_resp = _http(self.url + "/api/delegations", headers=hdr_a)
         self.assertEqual(del_resp["delegations"], [])
 
@@ -180,7 +180,7 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
             ],
         })
         self.assertEqual(c_404, 404)
-        self.assertEqual(_http(self.url + f"/requests/{r1['id']}")[1]["status"], "pending")
+        self.assertEqual(_http(self.url + f"/requests/{r1['id']}", headers=hdr_a)[1]["status"], "pending")
 
         # suite.release: seq=3 supersedes seq=2; equal seq stays pending
         _, sr2 = _http(self.url + "/requests", method="POST", body={
@@ -195,9 +195,9 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
             "repo": "org/repo-a", "action": "suite.release", "suite_seq": 3,
             "target_path": "zreflect/SEAL.json", "prev_sha256": "t1", "target_sha256": "t3b",
         })
-        self.assertEqual(_http(self.url + f"/requests/{sr2['id']}")[1]["status"], "superseded")
-        self.assertEqual(_http(self.url + f"/requests/{sr3a['id']}")[1]["status"], "pending")
-        self.assertEqual(_http(self.url + f"/requests/{sr3b['id']}")[1]["status"], "pending")
+        self.assertEqual(_http(self.url + f"/requests/{sr2['id']}", headers=hdr_a)[1]["status"], "superseded")
+        self.assertEqual(_http(self.url + f"/requests/{sr3a['id']}", headers=hdr_a)[1]["status"], "pending")
+        self.assertEqual(_http(self.url + f"/requests/{sr3b['id']}", headers=hdr_a)[1]["status"], "pending")
 
         # Empty withdraw returns 400; withdrawing sr3a then resubmitting creates fresh pending
         self.assertEqual(_http(self.url + "/api/withdraw", method="POST", headers=hdr_a, body={"req_id": ""})[0], 400)
@@ -220,7 +220,7 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         self.assertEqual(_http(self.url + "/api/decide", method="POST", headers=hdr_a, body={
             "req_id": r_del_seed["id"], "mode": "delegate_30m",
         })[0], 200)
-        del_id = _http(self.url + f"/requests/{r_del_seed['id']}")[1]["receipt"]["delegation_id"]
+        del_id = _http(self.url + f"/requests/{r_del_seed['id']}", headers=hdr_a)[1]["receipt"]["delegation_id"]
         _, r_del_child = _http(self.url + "/requests", method="POST", body={
             "repo": "org/repo-a", "action": "question.modify",
             "target_path": "questions/02.md", "prev_sha256": "b0", "target_sha256": "b1",
@@ -257,6 +257,50 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         targets = [x["target_sha256"] for x in rec_a["receipts"]]
         self.assertEqual(targets, ["s_keep"])
 
+    def test_get_request_item_requires_auth_and_repo_scope(self) -> None:
+        _, req_a = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "seal.core",
+            "target_path": "secrets.json", "prev_sha256": "p0", "target_sha256": "p1",
+            "target_content": '{"secret": true}',
+        })
+        self.assertEqual(_http(self.url + f"/requests/{req_a['id']}")[0], 403)
+        self.assertEqual(_http(self.url + "/requests/org%2Frepo-a%231")[0], 403)
+        self.assertEqual(_http(self.url + f"/requests/{req_a['id']}", headers={"Authorization": f"Bearer {self.tok_b}"})[0], 403)
+        code, got = _http(self.url + f"/requests/{req_a['id']}", headers={"Authorization": f"Bearer {self.tok_a}"})
+        self.assertEqual(code, 200)
+        self.assertEqual(got["target_content"], '{"secret": true}')
+        self.assertEqual(_http(self.url + "/requests/req-does-not-exist", headers={"Authorization": f"Bearer {self.tok_a}"})[0], 404)
+
+    def test_cli_admin_commands(self) -> None:
+        import contextlib
+        import io
+        import unittest.mock
+
+        from approver.cli import main as cli_main
+        from approver.crypto import verify_passphrase
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir, pass_file = root / "state", root / "admin.pass"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main([
+                    "--state-dir", str(state_dir), "--pass-file", str(pass_file),
+                    "--issue-thread-token", "t1", "--repos", "org/a,org/b",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(buf.getvalue().strip().startswith("ef-tok-"))
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli_main(["--state-dir", str(state_dir), "--pass-file", str(pass_file), "--bind-keychain", "t1", "org/c"])
+                cli_main(["--state-dir", str(state_dir), "--pass-file", str(pass_file), "--list-keychains"])
+            self.assertIn("t1: org/a, org/b, org/c", buf.getvalue())
+
+            buf = io.StringIO()
+            with unittest.mock.patch("sys.stdin", io.StringIO("my-pw\n")), contextlib.redirect_stdout(buf):
+                self.assertEqual(cli_main(["--hash-pass"]), 0)
+            self.assertEqual(verify_passphrase(buf.getvalue(), "my-pw"), ("admin", frozenset({"*"})))
 
 
 if __name__ == "__main__":
