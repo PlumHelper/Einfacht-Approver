@@ -21,25 +21,27 @@ Python 3.11 or newer. One dependency: `cryptography`.
 
 ```bash
 git clone <this repository> && cd Einfacht-Approver
-pip install .
+sudo pip install .
 ```
 
-This provides the `einfacht-approver` command (`python3 -m approver` is equivalent).
+This provides the `einfacht-approver` command (`python3 -m approver` is equivalent). It is installed system-wide so that root can run it.
 
 ## Run
 
-Defaults point at `/etc` and `/var/lib` and need root. Without root the process exits with `PermissionError: /var/lib/einfacht-approver`. Pass both paths explicitly:
+The service runs as root. Keys, the database and `admin.pass` are root-owned, so a process running as the agent's user cannot read the signing key or edit the approval rules.
 
 ```bash
-mkdir -p ~/.einfacht-approver && cd ~/.einfacht-approver
+sudo install -d -m 700 /etc/einfacht-approver
 
 # 1. Write the owner passphrase as a PBKDF2 hash.
-printf 'your passphrase' | einfacht-approver --hash-pass > admin.pass
-chmod 600 admin.pass
+printf 'your passphrase' | einfacht-approver --hash-pass | sudo tee /etc/einfacht-approver/admin.pass >/dev/null
+sudo chmod 600 /etc/einfacht-approver/admin.pass
 
-# 2. Start. The first start creates signing_key.pem (mode 600) and signing_pub.pem in --state-dir.
-einfacht-approver --state-dir ./state --pass-file ./admin.pass
+# 2. Start. The first start creates signing_key.pem (mode 600) and signing_pub.pem in /var/lib/einfacht-approver (mode 700).
+sudo einfacht-approver
 ```
+
+`systemd/einfacht-approver.service` runs the same command as a unit. To keep state elsewhere, pass `--state-dir` and `--pass-file` (see Settings).
 
 Listens on `127.0.0.1:18443` (`--host`, `--port`). The Web UI is on the same address. Log in with the passphrase.
 
@@ -113,12 +115,10 @@ Other endpoints: `POST /api/decide-batch`, `POST /api/withdraw`, `POST /api/revo
 An approver session that should act on a few repos gets a token bound to those repos. Decisions on any other repo are rejected.
 
 ```bash
-einfacht-approver --state-dir ./state --pass-file ./admin.pass \
-  --issue-thread-token <THREAD_ID> --repos org/repo-a,org/repo-b     # prints ef-tok-...
+sudo einfacht-approver --issue-thread-token <THREAD_ID> --repos org/repo-a,org/repo-b   # prints ef-tok-...
 
-einfacht-approver --state-dir ./state --pass-file ./admin.pass --list-keychains
-einfacht-approver --state-dir ./state --pass-file ./admin.pass \
-  --bind-keychain <THREAD_ID> org/repo-c                              # add more repos
+sudo einfacht-approver --list-keychains
+sudo einfacht-approver --bind-keychain <THREAD_ID> org/repo-c   # add more repos
 ```
 
 Keychains can also be edited in the Web UI (admin only). Tokens are shown to admins only.
@@ -128,8 +128,7 @@ Keychains can also be edited in the Web UI (admin only). Tokens are shown to adm
 Optional second listener, off by default.
 
 ```bash
-einfacht-approver --state-dir ./state --pass-file ./admin.pass \
-  --tls-port 18444 --tls-cert tls.crt --tls-key tls.key
+sudo einfacht-approver --tls-port 18444   # reads /etc/einfacht-approver/tls.crt and tls.key
 ```
 
 Binds `127.0.0.1` unless `--tls-host` is set. Session cookies carry `Secure` on this listener.
@@ -148,7 +147,7 @@ State directory contents: `approver.db` (SQLite, WAL), `signing_key.pem`, `signi
 
 ## Keep it separate
 
-Do not install this service into the Einfacht repo it approves, and do not run it as the same user as the agents it approves. If an agent can read `signing_key.pem` or write `admin.pass`, the approval means nothing.
+Do not install this service into the Einfacht repo it approves. If an agent can read `signing_key.pem` or write `admin.pass`, the approval means nothing; that is why the service runs as root.
 
 ## Test
 
