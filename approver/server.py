@@ -1,6 +1,7 @@
 """ThreadingHTTPServer implementing Approver Protocol v2 and RBAC-scoped Web UI."""
 from __future__ import annotations
 
+import contextlib
 import html
 import http.cookies
 import http.server
@@ -497,10 +498,8 @@ class _TLSThreadingHTTPServer(http.server.ThreadingHTTPServer):
             tls_sock = self.ssl_context.wrap_socket(request, server_side=True)
             tls_sock.settimeout(None)
         except (ssl.SSLError, OSError):
-            try:
+            with contextlib.suppress(OSError):
                 request.close()
-            except OSError:
-                pass
             return
         super().process_request_thread(tls_sock, client_address)
 

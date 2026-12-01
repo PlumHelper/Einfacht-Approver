@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import ssl
 import sys
@@ -17,7 +18,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Einfacht Approver v2 Control Plane")
     parser.add_argument("--host", default=os.environ.get("APPROVER_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("APPROVER_PORT", "18443")))
-    parser.add_argument("--tls-host", default=os.environ.get("APPROVER_TLS_HOST", "0.0.0.0"))
+    parser.add_argument("--tls-host", default=os.environ.get("APPROVER_TLS_HOST", "0.0.0.0"))  # noqa: S104 - TLS listener is opt-in (--tls-port)
     parser.add_argument("--tls-port", type=int, default=int(os.environ.get("APPROVER_TLS_PORT", "0")))
     parser.add_argument("--tls-cert", default=os.environ.get("APPROVER_TLS_CERT", "/etc/einfacht-approver/tls.crt"))
     parser.add_argument("--tls-key", default=os.environ.get("APPROVER_TLS_KEY", "/etc/einfacht-approver/tls.key"))
@@ -70,10 +71,8 @@ def main(argv: list[str] | None = None) -> int:
             ssl_ctx.load_cert_chain(certfile=str(cert_p), keyfile=str(key_p))
             tls_srv = create_server(args.tls_host, args.tls_port, store, ssl_context=ssl_ctx)
             threading.Thread(target=tls_srv.serve_forever, name="approver-tls", daemon=True).start()
-        try:
+        with contextlib.suppress(KeyboardInterrupt):
             srv.serve_forever()
-        except KeyboardInterrupt:
-            pass
     finally:
         if tls_srv is not None:
             tls_srv.shutdown()

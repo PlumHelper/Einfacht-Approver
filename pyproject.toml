@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "einfacht-approver"
+version = "0.2.0"
+description = "Out-of-band Ed25519 approval control plane for Einfacht fleets"
+readme = "README.md"
+license = { text = "MPL-2.0" }
+requires-python = ">=3.11"
+dependencies = ["cryptography>=42"]
+
+[project.scripts]
+einfacht-approver = "approver.cli:main"
+
+[tool.setuptools]
+packages = ["approver"]

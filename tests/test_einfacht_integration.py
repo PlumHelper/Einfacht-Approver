@@ -145,6 +145,8 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
             repo_dir = root / f"fleet-upgrade-{i}"
             anc = trust.load_anchors(str(repo_dir))
             anc["approver_pub"] = self.store.key_info()[0]
+            # Einfacht anchors every active policy JSON (secrets.json etc.) since suite_seq 19.
+            anc["policy_files"] = trust.policy_files_map(str(repo_dir))
             trust.write_anchors(str(repo_dir), anc)
             prev_sha = trust.sha256_file(str(repo_dir / "reflect-local" / "hook.py"))
             (repo_dir / "reflect-local" / "hook.py").write_text("# modified hook\n", encoding="utf-8")

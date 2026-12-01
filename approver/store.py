@@ -527,7 +527,7 @@ class ApproverStore:
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         params.append(limit)
         rows = self._conn().execute(
-            f"SELECT * FROM requests {where}ORDER BY created_at DESC LIMIT ?",
+            f"SELECT * FROM requests {where}ORDER BY created_at DESC LIMIT ?",  # noqa: S608 - `where` is built from fixed fragments, values are bound
             params,
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
@@ -648,7 +648,7 @@ class ApproverStore:
         else:
             placeholders = ",".join("?" for _ in allowed_repos)
             rows = c.execute(
-                f"SELECT * FROM delegations WHERE repo IN ({placeholders}) AND expires_at > ? ORDER BY created_at DESC",
+                f"SELECT * FROM delegations WHERE repo IN ({placeholders}) AND expires_at > ? ORDER BY created_at DESC",  # noqa: S608 - placeholders only
                 [*sorted(allowed_repos), now],
             ).fetchall()
         return [dict(r) for r in rows], rev
