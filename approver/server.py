@@ -6,6 +6,7 @@ import html
 import http.cookies
 import http.server
 import json
+import re
 import ssl
 import urllib.parse
 from typing import Any
@@ -337,6 +338,16 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         if not isinstance(body, dict) or not all(str(body.get(k) or "").strip() for k in ("repo", "action", "target_path", "target_sha256")):
             self._json(400, {"error": "missing_fields"})
             return
+        if body.get("action") in ("question.create", "question.modify"):
+            tc = str(body.get("target_content") or "")
+            m = re.search(r"^\*\*Settling:\*\*\s*(.+)$", tc, re.MULTILINE)
+            if m:
+                cmd = m.group(1).split(" -- ")[0].strip()
+                stripped = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", " ", cmd).replace("||", " ")
+                if "|" in stripped and not re.search(r"(?:pipefail|\btest\s+-[fde]|(?:\[\[|\[)\s+-[fde]\s)", cmd):
+                    self._json(400, {"error": "bare_pipe_unprotected",
+                                     "detail": "Settling cmd uses unprotected bare pipe; add pipefail or test -f guard"})
+                    return
         try:
             req, is_new = self.store.submit_request(body)
         except ValueError as exc:
