@@ -18,7 +18,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Einfacht Approver v2 Control Plane")
     parser.add_argument("--host", default=os.environ.get("APPROVER_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("APPROVER_PORT", "18443")))
-    parser.add_argument("--tls-host", default=os.environ.get("APPROVER_TLS_HOST", "0.0.0.0"))  # noqa: S104 - TLS listener is opt-in (--tls-port)
+    parser.add_argument("--tls-host", default=os.environ.get("APPROVER_TLS_HOST", "127.0.0.1"))
     parser.add_argument("--tls-port", type=int, default=int(os.environ.get("APPROVER_TLS_PORT", "0")))
     parser.add_argument("--tls-cert", default=os.environ.get("APPROVER_TLS_CERT", "/etc/einfacht-approver/tls.crt"))
     parser.add_argument("--tls-key", default=os.environ.get("APPROVER_TLS_KEY", "/etc/einfacht-approver/tls.key"))
