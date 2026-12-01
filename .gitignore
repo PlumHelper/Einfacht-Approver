@@ -12,3 +12,5 @@ __pycache__/
 *.url
 .env
 state/
+build/
+*.egg-info/
