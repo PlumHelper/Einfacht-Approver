@@ -78,13 +78,12 @@ Other ways to supply the key: install it at `/etc/einfacht-approver/signing_pub.
 
 ## Approval loop
 
-After editing a pinned file the gate reports `approval.receipt_required`. Gates never contact the service. Use the four steps:
+After editing a pinned file the gate reports `approval.receipt_required`. Gates never contact the service. Use the three steps:
 
 ```bash
 python3 zreflect/trust.py --submit   # files requests; exit code 1 while pending is normal
 # approve out of band (see below)
-python3 zreflect/trust.py --pull     # downloads receipts into <git-common-dir>/einfacht-receipt.json
-python3 zreflect/trust.py --sync     # verifies receipts locally and advances ANCHORS.json
+python3 zreflect/trust.py --sync     # downloads receipts into <git-common-dir>/einfacht-receipt.json, verifies locally and advances ANCHORS.json
 python3 zreflect/registry.py --run commit
 ```
 
