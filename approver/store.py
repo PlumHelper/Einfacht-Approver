@@ -1,4 +1,4 @@
-"""SQLite WAL-backed store with composite indexes, RBAC, and atomic suite_seq concurrency control."""
+"""SQLite WAL-backed store with composite indexes and RBAC."""
 from __future__ import annotations
 
 import contextlib
