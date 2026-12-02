@@ -100,8 +100,10 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
                 repo_dir = root / f"fleet-upgrade-{i}"
                 shutil.copytree(suite_v1, repo_dir)
                 (repo_dir / "reflect-local").mkdir(parents=True)
-                (repo_dir / "reflect-local" / "hook.py").write_text("# custom hook\n", encoding="utf-8")
-                (repo_dir / "reflect-local" / "measure_app.py").write_text("def measure():\n    return {}\n", encoding="utf-8")
+                (repo_dir / "reflect-local" / "hook.py").write_text("# custom hook\n", encoding="utf-8", newline="\n")
+                (repo_dir / "reflect-local" / "measure_app.py").write_text(
+                    "def measure():\n    return {}\n", encoding="utf-8", newline="\n"
+                )
                 r_init = subprocess.run([sys.executable, "zreflect/facts.py", "--init"], check=False, cwd=repo_dir, capture_output=True, text=True)
                 self.assertEqual(r_init.returncode, 0, r_init.stderr + r_init.stdout)
                 trust.write_anchors(str(repo_dir), {
@@ -110,7 +112,7 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
                     "upstream_repo": "ArchivalEra/Einfacht",
                     "lock_core": True,
                     "revoked_ids": [], "suite_seq": 1, "suite_tree_sha256": "",
-                    "knobs_sha256": trust.sha256_file(str(repo_dir / "knobs.json")) or "NONE", "questions_dir": "questions",
+                    "knobs_sha256": trust._sha256_norm_file(str(repo_dir / "knobs.json")) or "NONE", "questions_dir": "questions",
                     "custom_scripts": trust.local_scripts_map(str(repo_dir)),
                     "off_gates": [], "principles": {}, "questions": {},
                 })
@@ -138,9 +140,9 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
                 # Einfacht anchors every active policy JSON (secrets.json etc.) since suite_seq 19.
                 anc["policy_files"] = trust.policy_files_map(str(repo_dir))
                 trust.write_anchors(str(repo_dir), anc)
-                prev_sha = trust.sha256_file(str(repo_dir / "reflect-local" / "hook.py"))
-                (repo_dir / "reflect-local" / "hook.py").write_text("# modified hook\n", encoding="utf-8")
-                new_sha = trust.sha256_file(str(repo_dir / "reflect-local" / "hook.py"))
+                prev_sha = trust._sha256_norm_file(str(repo_dir / "reflect-local" / "hook.py"))
+                (repo_dir / "reflect-local" / "hook.py").write_text("# modified hook\n", encoding="utf-8", newline="\n")
+                new_sha = trust._sha256_norm_file(str(repo_dir / "reflect-local" / "hook.py"))
                 probs = trust.check_knobs_anchor(root=str(repo_dir), receipt={"receipts": []})
                 self.assertEqual([p.code for p in probs], ["approval.receipt_required"])
 
@@ -221,7 +223,7 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
         trust.write_anchors(str(legacy_repo), {
             "schema": 1, "repo": "org/legacy-unlocked", "approver_pub": pub, "lock_core": False,
             "revoked_ids": [], "suite_seq": 1, "suite_tree_sha256": "",
-            "knobs_sha256": trust.sha256_file(str(legacy_repo / "knobs.json")) or "NONE",
+            "knobs_sha256": trust._sha256_norm_file(str(legacy_repo / "knobs.json")) or "NONE",
             "questions_dir": "questions", "custom_scripts": {}, "off_gates": [],
             "principles": {"doc_py_sha256": "stale", "principles_md_sha256": "stale", "no_principles": False},
             "questions": {},
@@ -325,8 +327,8 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
 
             repo_dir = root / "hybrid-repo"
             (repo_dir / "reflect-local").mkdir(parents=True)
-            (repo_dir / "knobs.json").write_text("{}\n", encoding="utf-8")
-            new_sha = trust.sha256_file(str(repo_dir / "knobs.json"))
+            (repo_dir / "knobs.json").write_text("{}\n", encoding="utf-8", newline="\n")
+            new_sha = trust._sha256_norm_file(str(repo_dir / "knobs.json"))
             trust.write_anchors(str(repo_dir), {
                 "schema": 2, "repo": "org/hybrid",
                 "approver_pub": pk_info["public_key_pem"],

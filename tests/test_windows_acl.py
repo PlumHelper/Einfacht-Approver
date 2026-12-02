@@ -15,14 +15,24 @@ from approver.store import ApproverStore
 
 
 def _read_win_sddl(path: Path) -> str:
-    ps_cmd = f"(Get-Acl -LiteralPath '{str(path).replace(chr(39), chr(39) * 2)}').Sddl"
-    res = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return res.stdout.strip()
+    resolved = path.resolve()
+    with tempfile.TemporaryDirectory() as dump_dir:
+        acl_file = Path(dump_dir) / "acl.txt"
+        res = subprocess.run(
+            [crypto._resolve_icacls(), str(resolved), "/save", str(acl_file)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise AssertionError(
+                f"icacls /save failed rc={res.returncode} stdout={res.stdout!r} stderr={res.stderr!r}"
+            )
+        lines = [ln.strip() for ln in acl_file.read_text(encoding="utf-16").splitlines() if ln.strip()]
+        for ln in lines:
+            if "D:" in ln:
+                return ln
+        raise AssertionError(f"No DACL SDDL line found for {resolved}: {lines!r}")
 
 
 def _dacl_trustees(sddl: str) -> tuple[str, dict[str, str]]:
