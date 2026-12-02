@@ -118,7 +118,9 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
             self.assertEqual(r_init.returncode, 0, r_init.stderr + r_init.stdout)
             trust.write_anchors(str(repo_dir), {
                 "schema": 1, "repo": f"org/app-{i}",
-                "approver_pub": self.store.key_info()[0], "lock_core": True,
+                "approver_pub": self.store.key_info()[0],
+                "upstream_release_pub": self.store.key_info()[0],
+                "lock_core": True,
                 "revoked_ids": [], "suite_seq": 1, "suite_tree_sha256": "",
                 "knobs_sha256": trust.sha256_file(str(repo_dir / "knobs.json")) or "NONE", "questions_dir": "questions",
                 "custom_scripts": trust.local_scripts_map(str(repo_dir)),

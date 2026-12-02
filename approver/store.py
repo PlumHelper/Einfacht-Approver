@@ -397,7 +397,7 @@ class ApproverStore:
             raise SuiteSeqConflictError(f"suite_seq {seq} <= last_released_seq {rel_row['last_seq']}")
 
     def _active_delegation(self, c: sqlite3.Connection, repo: str, action: str, now: int) -> sqlite3.Row | None:
-        if action == "suite.release":
+        if action in ("suite.release", "key.rotate"):
             return None
         return c.execute(
             """SELECT d.* FROM delegations d
@@ -560,8 +560,8 @@ class ApproverStore:
             raise ForbiddenError(f"approver {approver!r} cannot access {req['repo']!r}")
         if req["action"] == "suite.release" and "*" not in allowed_repos:
             raise ForbiddenError("suite.release requires wildcard ownership")
-        if req["action"] == "suite.release" and mode == "delegate_30m":
-            raise ForbiddenError("suite.release cannot create delegations")
+        if req["action"] in ("suite.release", "key.rotate") and mode == "delegate_30m":
+            raise ForbiddenError(f"{req['action']} cannot create delegations")
 
     def _approve_one_in_tx(self, c: sqlite3.Connection, req: dict[str, Any], mode: str,
                            *, approver: str, now: int) -> None:

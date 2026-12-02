@@ -166,6 +166,18 @@ class FleetStressTests(unittest.TestCase):
         )
         self.assertEqual(code_del, 403)
 
+        # key.rotate also cannot create delegate_30m delegations
+        _, kr = _http(self.base_url + "/requests", method="POST", body={
+            "repo": "org/repo-01", "action": "key.rotate",
+            "target_path": "ANCHORS.json", "prev_sha256": "a" * 64, "target_sha256": "b" * 64,
+        })
+        code_kr_del, _ = _http(
+            self.base_url + "/api/decide", method="POST",
+            headers={"X-Approver-Pass": self.passes["shard_a"][0]},
+            body={"req_id": kr["id"], "mode": "delegate_30m"},
+        )
+        self.assertEqual(code_kr_del, 403)
+
     def test_04_cross_repo_receipt_replay_rejected(self) -> None:
         same_prev, same_target = "1" * 64, "2" * 64
         _, req_a = _http(self.base_url + "/requests", method="POST", body={
