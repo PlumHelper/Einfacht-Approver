@@ -82,6 +82,12 @@ def restrict_windows_acl(
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
         raise PermissionError(f"icacls failed for {path}: {detail}")
+    if not public_read:
+        prune_cmd = [cmd[0], str(path), "/remove", "*S-1-3-4", WIN_SID_USERS, "*S-1-5-11", "*S-1-1-0"]
+        rem = subprocess.run(prune_cmd, check=False, capture_output=True, text=True)  # noqa: S603
+        if rem.returncode != 0:
+            detail = (rem.stderr or rem.stdout or f"rc={rem.returncode}").strip()
+            raise PermissionError(f"icacls remove failed for {path}: {detail}")
     return cmd
 
 
