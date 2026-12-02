@@ -113,6 +113,13 @@ class WindowsPathsAndAclUnitTests(unittest.TestCase):
             cfg.mkdir(parents=True)
             pass_file = cfg / "admin.pass"
             pass_file.write_text(crypto.hash_passphrase("win-owner-secret") + "\n", encoding="utf-8")
+            # Seed explicit non-admin read grants to verify --harden-win-acl strips them
+            subprocess.run(
+                [crypto._resolve_icacls(), str(pass_file), "/grant", f"{crypto.WIN_SID_USERS}:R", "*S-1-1-0:R"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
 
             store = ApproverStore(state, pass_file)
             store.close()
@@ -127,12 +134,12 @@ class WindowsPathsAndAclUnitTests(unittest.TestCase):
             ])
             self.assertEqual(rc, 0)
 
-            admin_sids = {"SY", "S-1-5-18", "BA", "S-1-5-32-544"}
+            admin_sids = {"SY", "S-1-5-18", "BA", "S-1-5-32-544", "LA"}
             for private_target in (state, cfg, pass_file, state / "signing_key.pem", state / "approver.db"):
                 flags, trustees = _dacl_trustees(_read_win_sddl(private_target))
                 self.assertIn("P", flags, (private_target, flags))
                 self.assertTrue(set(trustees).issubset(admin_sids), (private_target, trustees))
-                self.assertTrue({"SY", "BA"}.intersection(trustees), (private_target, trustees))
+                self.assertTrue({"SY", "BA"}.issubset(trustees), (private_target, trustees))
 
             pub_dst = base / "signing_pub.pem"
             self.assertTrue(pub_dst.is_file())

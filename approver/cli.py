@@ -113,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
         print(crypto.hash_passphrase(pw))
         return 0
     if args.harden_win_acl:
+        if os.name != "nt":
+            print("--harden-win-acl requires Windows (use chmod 0700/0600 on POSIX)", file=sys.stderr)
+            return 1
         try:
             paths = crypto.harden_windows_acl(
                 Path(args.state_dir),
