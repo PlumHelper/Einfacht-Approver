@@ -28,7 +28,7 @@ This provides the `einfacht-approver` command (`python3 -m approver` is equivale
 
 ## Run
 
-The service runs as root. Keys, the database and `admin.pass` are root-owned, so a process running as the agent's user cannot read the signing key or edit the approval rules.
+On POSIX, the service runs as `root`. Keys, the database and `admin.pass` are root-owned (`0700` / `0600`), so a process running as the agent's user cannot read the signing key or edit the approval rules:
 
 ```bash
 sudo install -d -m 700 /etc/einfacht-approver
@@ -42,6 +42,27 @@ sudo einfacht-approver
 ```
 
 `systemd/einfacht-approver.service` runs the same command as a unit. To keep state elsewhere, pass `--state-dir` and `--pass-file` (see Settings).
+
+### Windows (`Administrator` / `SYSTEM` + NTFS ACL isolation)
+
+On Windows (`os.name == "nt"`), POSIX `chmod(0o600)` does not isolate NTFS files across users. Run the Approver as an Administrator or `NT AUTHORITY\SYSTEM` Windows service, and run coding agents under a separate standard `Users` account:
+
+- Default paths resolve automatically to `%ProgramData%\einfacht-approver\config` (`admin.pass`, `tls.crt`, `tls.key`) and `%ProgramData%\einfacht-approver\state` (`approver.db`, `signing_key.pem`, `pq_signing_key.pem`).
+- On first elevated creation (and explicitly via `--harden-win-acl`), `einfacht-approver` runs `icacls` using language-neutral SIDs (`*S-1-5-18` `SYSTEM` and `*S-1-5-32-544` `BUILTIN\Administrators`), disabling inheritance (`/inheritance:r`) and stripping `*S-1-3-4` (`OWNER RIGHTS`), `*S-1-5-32-545` (`Users`), `*S-1-5-11` (`Authenticated Users`), and `*S-1-1-0` (`Everyone`).
+- `--harden-win-acl` also publishes `signing_pub.pem` (and optional `pq_signing_pub.pem`) read-only to `Users` at `%ProgramData%\einfacht-approver\signing_pub.pem` so unprivileged agents can verify receipts offline without access to `config\` or `state\`.
+
+```powershell
+# In an elevated Administrator PowerShell:
+pip install .
+New-Item -ItemType Directory -Force "$env:ProgramData\einfacht-approver\config" | Out-Null
+$hash = "your passphrase" | python -m approver --hash-pass
+[IO.File]::WriteAllText("$env:ProgramData\einfacht-approver\config\admin.pass", "$hash`n")
+
+# Generate keys on first run, then enforce SYSTEM + Administrators NTFS ACLs & publish signing_pub.pem:
+Start-Process python -ArgumentList "-m","approver" -PassThru | Stop-Process   # or start once cleanly, then stop
+python -m approver --harden-win-acl
+python -m approver
+```
 
 Listens on `127.0.0.1:18443` (`--host`, `--port`). The Web UI is on the same address. Log in with the passphrase.
 
@@ -72,7 +93,7 @@ export EINFACHT_APPROVER_PUB=$PWD/approver_pub.pem   # PEM text or a file path
 python3 zreflect/trust.py --init     # writes ANCHORS.json with this public key
 ```
 
-Other ways to supply the key: install it at `/etc/einfacht-approver/signing_pub.pem`, or edit `PINNED_APPROVER_PUB` in `zreflect/trust.py` and reseal. The built-in default is the author's key and will not verify your receipts.
+Other ways to supply the key: install it at `/etc/einfacht-approver/signing_pub.pem` on POSIX or `%ProgramData%\einfacht-approver\signing_pub.pem` on Windows (`zreflect/trust.py` checks both automatically), or edit `PINNED_APPROVER_PUB` in `zreflect/trust.py` and reseal. The built-in default is the author's key and will not verify your receipts.
 
 `ANCHORS.json["repo"]` is `<owner>/<repo>` taken from `origin` (the directory name if there is no remote). It must match a repo in the approver's keychain.
 
@@ -134,28 +155,30 @@ Binds `127.0.0.1` unless `--tls-host` is set. Session cookies carry `Secure` on 
 
 ## Settings
 
-| Flag | Environment | Default |
-|---|---|---|
-| `--host` / `--port` | `APPROVER_HOST` / `APPROVER_PORT` | `127.0.0.1` / `18443` |
-| `--tls-host` / `--tls-port` | `APPROVER_TLS_HOST` / `APPROVER_TLS_PORT` | `127.0.0.1` / `0` (off) |
-| `--tls-cert` / `--tls-key` | `APPROVER_TLS_CERT` / `APPROVER_TLS_KEY` | `/etc/einfacht-approver/tls.{crt,key}` |
-| `--state-dir` | `APPROVER_STATE_DIR` | `/var/lib/einfacht-approver` |
-| `--pass-file` | `APPROVER_PASS_FILE` | `/etc/einfacht-approver/admin.pass` |
+| Flag | Environment | POSIX Default | Windows Default |
+|---|---|---|---|
+| `--host` / `--port` | `APPROVER_HOST` / `APPROVER_PORT` | `127.0.0.1` / `18443` | `127.0.0.1` / `18443` |
+| `--tls-host` / `--tls-port` | `APPROVER_TLS_HOST` / `APPROVER_TLS_PORT` | `127.0.0.1` / `0` (off) | `127.0.0.1` / `0` (off) |
+| `--tls-cert` / `--tls-key` | `APPROVER_TLS_CERT` / `APPROVER_TLS_KEY` | `/etc/einfacht-approver/tls.{crt,key}` | `%ProgramData%\einfacht-approver\config\tls.{crt,key}` |
+| `--state-dir` | `APPROVER_STATE_DIR` | `/var/lib/einfacht-approver` | `%ProgramData%\einfacht-approver\state` |
+| `--pass-file` | `APPROVER_PASS_FILE` | `/etc/einfacht-approver/admin.pass` | `%ProgramData%\einfacht-approver\config\admin.pass` |
+| `--pub-dir` | `APPROVER_PUB_DIR` | `/etc/einfacht-approver` | `%ProgramData%\einfacht-approver` |
 
-State directory contents: `approver.db` (SQLite, WAL), `signing_key.pem`, `signing_pub.pem`. Back up `signing_key.pem`; losing it means re-anchoring every consumer repo with a new public key. `systemd/einfacht-approver.service` is a unit file for a root install.
+State directory contents: `approver.db` (SQLite, WAL), `signing_key.pem`, `signing_pub.pem` (and optional `pq_signing_key.pem` / `pq_signing_pub.pem`). Back up `signing_key.pem`; losing it means re-anchoring every consumer repo with a new public key. `systemd/einfacht-approver.service` is a unit file for a root install; on Windows use `--harden-win-acl` to enforce `SYSTEM` + `Administrators` NTFS ACL isolation.
 
 ## Keep it separate
 
-Do not install this service into the Einfacht repo it approves. If an agent can read `signing_key.pem` or write `admin.pass`, the approval means nothing; that is why the service runs as root.
+Do not install this service into the Einfacht repo it approves. If an agent can read `signing_key.pem` or write `admin.pass`, the approval means nothing; that is why the service runs as `root` on POSIX or `SYSTEM` / Administrator with NTFS ACL isolation on Windows, while agents run unprivileged.
 
 ## Test
 
 ```bash
-python3 -m unittest discover -s tests
+python3 -m unittest discover -s tests -v
 ruff check .
+mypy approver --check-untyped-defs --ignore-missing-imports
 ```
 
-Some tests read a checkout of Einfacht from a sibling directory or from `EINFACHT_ROOT`. Verified on Python 3.11 and 3.13.
+Tests verify `EINFACHT_ROOT` sibling fleet integration and live `icacls` NTFS ACL isolation (`tests/test_windows_acl.py`) across `ubuntu-latest` and `windows-latest` on Python 3.11, 3.12, and 3.13.
 
 ## License
 
