@@ -182,32 +182,32 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         self.assertEqual(c_404, 404)
         self.assertEqual(_http(self.url + f"/requests/{r1['id']}", headers=hdr_a)[1]["status"], "pending")
 
-        # suite.release: seq=3 supersedes seq=2; equal seq stays pending
-        _, sr2 = _http(self.url + "/requests", method="POST", body={
-            "repo": "org/repo-a", "action": "suite.release", "suite_seq": 2,
-            "target_path": "zreflect/SEAL.json", "prev_sha256": "t1", "target_sha256": "t2",
+        # key.rotate: newer request on same target supersedes earlier pending request
+        _, kr1 = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "key.rotate", "suite_seq": 2,
+            "target_path": "ANCHORS.json", "prev_sha256": "t1", "target_sha256": "t2",
         })
-        _, sr3a = _http(self.url + "/requests", method="POST", body={
-            "repo": "org/repo-a", "action": "suite.release", "suite_seq": 3,
-            "target_path": "zreflect/SEAL.json", "prev_sha256": "t1", "target_sha256": "t3a",
+        _, kr2a = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "key.rotate", "suite_seq": 3,
+            "target_path": "ANCHORS.json", "prev_sha256": "t1", "target_sha256": "t3a",
         })
-        _, sr3b = _http(self.url + "/requests", method="POST", body={
-            "repo": "org/repo-a", "action": "suite.release", "suite_seq": 3,
-            "target_path": "zreflect/SEAL.json", "prev_sha256": "t1", "target_sha256": "t3b",
+        _, kr2b = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "key.rotate", "suite_seq": 3,
+            "target_path": "ANCHORS.json", "prev_sha256": "t1", "target_sha256": "t3b",
         })
-        self.assertEqual(_http(self.url + f"/requests/{sr2['id']}", headers=hdr_a)[1]["status"], "superseded")
-        self.assertEqual(_http(self.url + f"/requests/{sr3a['id']}", headers=hdr_a)[1]["status"], "pending")
-        self.assertEqual(_http(self.url + f"/requests/{sr3b['id']}", headers=hdr_a)[1]["status"], "pending")
+        self.assertEqual(_http(self.url + f"/requests/{kr1['id']}", headers=hdr_a)[1]["status"], "superseded")
+        self.assertEqual(_http(self.url + f"/requests/{kr2a['id']}", headers=hdr_a)[1]["status"], "superseded")
+        self.assertEqual(_http(self.url + f"/requests/{kr2b['id']}", headers=hdr_a)[1]["status"], "pending")
 
-        # Empty withdraw returns 400; withdrawing sr3a then resubmitting creates fresh pending
+        # Empty withdraw returns 400; withdrawing kr2b then resubmitting creates fresh pending
         self.assertEqual(_http(self.url + "/api/withdraw", method="POST", headers=hdr_a, body={"req_id": ""})[0], 400)
-        self.assertEqual(_http(self.url + "/api/withdraw", method="POST", headers=hdr_a, body={"req_id": sr3a["id"]})[0], 200)
-        _, sr3a_again = _http(self.url + "/requests", method="POST", body={
-            "repo": "org/repo-a", "action": "suite.release", "suite_seq": 3,
-            "target_path": "zreflect/SEAL.json", "prev_sha256": "t1", "target_sha256": "t3a",
+        self.assertEqual(_http(self.url + "/api/withdraw", method="POST", headers=hdr_a, body={"req_id": kr2b["id"]})[0], 200)
+        _, kr2b_again = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "key.rotate", "suite_seq": 3,
+            "target_path": "ANCHORS.json", "prev_sha256": "t1", "target_sha256": "t3b",
         })
-        self.assertEqual(sr3a_again["status"], "pending")
-        self.assertNotEqual(sr3a_again["id"], sr3a["id"])
+        self.assertEqual(kr2b_again["status"], "pending")
+        self.assertNotEqual(kr2b_again["id"], kr2b["id"])
 
     def test_get_receipts_excludes_revoked_expired_and_survives_over_200_rows(self) -> None:
         hdr_a = {"Authorization": f"Bearer {self.tok_a}"}

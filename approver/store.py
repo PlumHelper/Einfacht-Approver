@@ -14,7 +14,7 @@ from typing import Any
 
 from . import crypto
 
-NON_DELEGABLE_ACTIONS = frozenset({"suite.release", "key.rotate", "suite.switch"})
+NON_DELEGABLE_ACTIONS = frozenset({"key.rotate", "suite.switch"})
 
 _SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -79,13 +79,6 @@ CREATE TABLE IF NOT EXISTS repo_counters (
     last_seq INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS suite_releases (
-    upstream_repo TEXT PRIMARY KEY,
-    last_seq INTEGER NOT NULL,
-    tree_sha256 TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS approver_keychains (
     approver TEXT NOT NULL,
     repo TEXT NOT NULL,
@@ -105,13 +98,6 @@ CREATE TABLE IF NOT EXISTS thread_tokens (
 def can_access_repo(allowed_repos: frozenset[str], repo: str) -> bool:
     """True iff `allowed_repos` grants access to `repo` (`*` or exact match)."""
     return "*" in allowed_repos or repo in allowed_repos
-
-
-SUITE_RELEASE_COMPAT_EXPIRES_AT = 4102444800  # 2100-01-01T00:00:00Z compat for un-upgraded v2 clients
-
-
-class SuiteSeqConflictError(Exception):
-    """Raised when a concurrent `suite.release` collides with or regresses `last_seq`."""
 
 
 class ForbiddenError(Exception):
@@ -360,7 +346,7 @@ class ApproverStore:
     def _sign_req_receipt(self, req: dict[str, Any], *, decided_by: str,
                           delegation_id: str | None = None, ttl_sec: int = 3600) -> dict[str, Any]:
         now = int(time.time())
-        exp = SUITE_RELEASE_COMPAT_EXPIRES_AT if req["action"] == "suite.release" else now + ttl_sec
+        exp = now + ttl_sec
         payload: dict[str, Any] = {
             "id": f"rec-{uuid.uuid4().hex[:12]}",
             "req_id": req["id"],
@@ -387,16 +373,6 @@ class ApproverStore:
         if isinstance(raw_seq, (bool, float)):
             raise ValueError("invalid suite_seq")
         return int(raw_seq)
-
-    @staticmethod
-    def _assert_suite_seq_monotonic(c: sqlite3.Connection, repo: str, suite_seq: int | None,
-                                    *, require_positive: bool) -> None:
-        if require_positive and (suite_seq is None or suite_seq <= 0):
-            raise SuiteSeqConflictError("suite_seq must be a positive integer")
-        seq = int(suite_seq or 0)
-        rel_row = c.execute("SELECT last_seq FROM suite_releases WHERE upstream_repo=?", (repo,)).fetchone()
-        if rel_row is not None and seq <= int(rel_row["last_seq"]):
-            raise SuiteSeqConflictError(f"suite_seq {seq} <= last_released_seq {rel_row['last_seq']}")
 
     def _active_delegation(self, c: sqlite3.Connection, repo: str, action: str, now: int) -> sqlite3.Row | None:
         if action in NON_DELEGABLE_ACTIONS:
@@ -427,8 +403,6 @@ class ApproverStore:
             reused = self._reuse_existing_in_tx(c, key_fields, suite_seq, now)
             if reused is not None:
                 return reused
-            if action == "suite.release":
-                self._assert_suite_seq_monotonic(c, repo, suite_seq, require_positive=True)
 
             cnt_row = c.execute("SELECT last_seq FROM repo_counters WHERE repo=?", (repo,)).fetchone()
             next_num = (int(cnt_row["last_seq"]) if cnt_row else 0) + 1
@@ -460,7 +434,7 @@ class ApproverStore:
             )
             self._supersede_pending_in_tx(
                 c, repo=repo, action=action, target_path=target_path,
-                suite_seq=suite_seq, req_id=req_id, display_id=display_id, now=now,
+                req_id=req_id, display_id=display_id, now=now,
             )
             row = c.execute("SELECT * FROM requests WHERE id=?", (req_id,)).fetchone()
             return self._row_to_dict(row), (status == "pending")
@@ -505,18 +479,9 @@ class ApproverStore:
         return None
 
     def _supersede_pending_in_tx(self, c: sqlite3.Connection, *, repo: str, action: str,
-                                 target_path: str, suite_seq: int | None, req_id: str,
+                                 target_path: str, req_id: str,
                                  display_id: str, now: int) -> None:
         sup_reason = f"superseded by {display_id}"
-        if action == "suite.release":
-            c.execute(
-                """UPDATE requests
-                   SET status='superseded', deny_reason=?, decided_by='system:supersede', decided_at=?
-                   WHERE repo=? AND action='suite.release' AND status='pending'
-                     AND COALESCE(suite_seq, 0) < ? AND id != ?""",
-                (sup_reason, now, repo, int(suite_seq or 0), req_id),
-            )
-            return
         c.execute(
             """UPDATE requests
                SET status='superseded', deny_reason=?, decided_by='system:supersede', decided_at=?
@@ -560,20 +525,11 @@ class ApproverStore:
                            allowed_repos: frozenset[str]) -> None:
         if not can_access_repo(allowed_repos, req["repo"]):
             raise ForbiddenError(f"approver {approver!r} cannot access {req['repo']!r}")
-        if req["action"] == "suite.release" and "*" not in allowed_repos:
-            raise ForbiddenError("suite.release requires wildcard ownership")
         if req["action"] in NON_DELEGABLE_ACTIONS and mode == "delegate_30m":
             raise ForbiddenError(f"{req['action']} cannot create delegations")
 
     def _approve_one_in_tx(self, c: sqlite3.Connection, req: dict[str, Any], mode: str,
                            *, approver: str, now: int) -> None:
-        if req["action"] == "suite.release":
-            seq = int(req.get("suite_seq") or 0)
-            self._assert_suite_seq_monotonic(c, req["repo"], seq, require_positive=False)
-            c.execute(
-                "INSERT OR REPLACE INTO suite_releases(upstream_repo, last_seq, tree_sha256, updated_at) VALUES(?,?,?,?)",
-                (req["repo"], seq, req["target_sha256"], now),
-            )
         deleg_id = None
         if mode == "delegate_30m":
             deleg_id = f"del-{uuid.uuid4().hex[:10]}"

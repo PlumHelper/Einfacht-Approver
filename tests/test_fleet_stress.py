@@ -125,7 +125,7 @@ class FleetStressTests(unittest.TestCase):
             self.assertEqual(len(rec_resp["receipts"]), 5)
             self.assertTrue(all(rec["repo"] == repo for rec in rec_resp["receipts"]))
 
-    def test_03_rbac_cross_repo_and_suite_release_forbidden(self) -> None:
+    def test_03_rbac_cross_repo_and_non_delegable_actions(self) -> None:
         _, r1 = _http(self.base_url + "/requests", method="POST", body={
             "repo": "org/repo-06", "action": "gate.off", "target_path": "knobs.json",
             "prev_sha256": "NONE", "target_sha256": "a" * 64,
@@ -145,28 +145,7 @@ class FleetStressTests(unittest.TestCase):
         )
         self.assertEqual(code_dec, 403)
 
-        # nobody cannot approve anything; shard_b cannot approve suite.release for ArchivalEra/Einfacht
-        _, sr = _http(self.base_url + "/requests", method="POST", body={
-            "repo": "ArchivalEra/Einfacht", "action": "suite.release",
-            "target_path": "zreflect/SEAL.json", "prev_sha256": "0" * 64,
-            "target_sha256": "b" * 64, "suite_seq": 1,
-        })
-        code_sr, _ = _http(
-            self.base_url + "/api/decide", method="POST",
-            headers={"X-Approver-Pass": self.passes["shard_b"][0]},
-            body={"req_id": sr["id"], "mode": "single"},
-        )
-        self.assertEqual(code_sr, 403)
-
-        # Even owner cannot delegate_30m a suite.release
-        code_del, _ = _http(
-            self.base_url + "/api/decide", method="POST",
-            headers={"X-Approver-Pass": self.passes["owner"][0]},
-            body={"req_id": sr["id"], "mode": "delegate_30m"},
-        )
-        self.assertEqual(code_del, 403)
-
-        # key.rotate & suite.switch also cannot create delegate_30m delegations
+        # key.rotate & suite.switch cannot create delegate_30m delegations (even for owner)
         for act, tgt in (("key.rotate", "ANCHORS.json"), ("suite.switch", "zreflect/SEAL.json")):
             _, kr = _http(self.base_url + "/requests", method="POST", body={
                 "repo": "org/repo-01", "action": act,
@@ -174,7 +153,7 @@ class FleetStressTests(unittest.TestCase):
             })
             code_kr_del, _ = _http(
                 self.base_url + "/api/decide", method="POST",
-                headers={"X-Approver-Pass": self.passes["shard_a"][0]},
+                headers={"X-Approver-Pass": self.passes["owner"][0]},
                 body={"req_id": kr["id"], "mode": "delegate_30m"},
             )
             self.assertEqual(code_kr_del, 403)
@@ -228,38 +207,33 @@ class FleetStressTests(unittest.TestCase):
         )
         self.assertEqual([p.code for p in replay_probs], ["approval.scope_mismatch"])
 
-    def test_05_suite_seq_concurrent_race_and_downgrade(self) -> None:
-        req_ids = []
-        for i in range(8):
-            code, r = _http(self.base_url + "/requests", method="POST", body={
-                "repo": "ArchivalEra/Einfacht", "action": "suite.release",
-                "target_path": "zreflect/SEAL.json", "prev_sha256": "0" * 64,
-                "target_sha256": f"{i + 10:064x}", "suite_seq": 2,
-            })
-            self.assertIn(code, (200, 201))
-            req_ids.append(r["id"])
+    def test_05_concurrent_decide_and_dedup(self) -> None:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            subs = list(pool.map(
+                lambda _i: _http(self.base_url + "/requests", method="POST", body={
+                    "repo": "org/repo-01", "action": "suite.switch",
+                    "target_path": "zreflect/SEAL.json", "prev_sha256": "0" * 64,
+                    "target_sha256": "a" * 64, "suite_seq": 2,
+                }),
+                range(8),
+            ))
+        self.assertTrue(all(code in (200, 201) for code, _ in subs))
+        ids = {r["id"] for _, r in subs}
+        self.assertEqual(len(ids), 1)
+        req_id = next(iter(ids))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             decs = list(pool.map(
-                lambda rid: _http(
+                lambda _i: _http(
                     self.base_url + "/api/decide", method="POST",
                     headers={"X-Approver-Pass": self.passes["owner"][0]},
-                    body={"req_id": rid, "mode": "single"},
+                    body={"req_id": req_id, "mode": "single"},
                 ),
-                req_ids,
+                range(8),
             ))
-        ok_count = sum(1 for code, _ in decs if code == 200)
-        conflict_count = sum(1 for code, _ in decs if code == 409)
-        self.assertEqual(ok_count, 1)
-        self.assertEqual(conflict_count, 7)
-
-        # Old seq=1 must be rejected with 409
-        code_old, _ = _http(self.base_url + "/requests", method="POST", body={
-            "repo": "ArchivalEra/Einfacht", "action": "suite.release",
-            "target_path": "zreflect/SEAL.json", "prev_sha256": "0" * 64,
-            "target_sha256": "f" * 64, "suite_seq": 1,
-        })
-        self.assertEqual(code_old, 409)
+        self.assertTrue(all(code == 200 and body["status"] == "approved" for code, body in decs))
+        receipt_ids = {body["receipt"]["id"] for _, body in decs}
+        self.assertEqual(len(receipt_ids), 1)
 
     def test_06_1200_history_p99_and_denied_dedup(self) -> None:
         for i in range(1200):
@@ -431,8 +405,8 @@ class FleetStressTests(unittest.TestCase):
 
         # 2. Non-integer suite_seq must return 400
         c_bad_seq, _ = _http(self.base_url + "/requests", method="POST", body={
-            "repo": "ArchivalEra/Einfacht", "action": "suite.release",
-            "target_path": "zreflect/SEAL.json", "prev_sha256": "0" * 64,
+            "repo": "org/repo-01", "action": "gate.off",
+            "target_path": "knobs.json", "prev_sha256": "0" * 64,
             "target_sha256": "8" * 64, "suite_seq": "not-an-int",
         })
         self.assertEqual(c_bad_seq, 400)
@@ -473,11 +447,11 @@ class FleetStressTests(unittest.TestCase):
         self.assertEqual(fresh_req["status"], "pending")
         self.assertNotEqual(fresh_req["id"], req_exp["id"])
 
-        # 5. Scoped token bound explicitly to ArchivalEra/Einfacht CANNOT approve suite.release (needs '*')
-        self.store.bind_keychain_many("scoped-einfacht", ["ArchivalEra/Einfacht"])
-        scoped_tok = self.store.issue_thread_token("scoped-einfacht")
+        # 5. Scoped token bound to org/repo-01 CANNOT approve org/repo-06 and CANNOT delegate_30m suite.switch
+        self.store.bind_keychain_many("scoped-repo-01", ["org/repo-01"])
+        scoped_tok = self.store.issue_thread_token("scoped-repo-01")
         _, sr = _http(self.base_url + "/requests", method="POST", body={
-            "repo": "ArchivalEra/Einfacht", "action": "suite.release",
+            "repo": "org/repo-06", "action": "suite.switch",
             "target_path": "zreflect/SEAL.json", "prev_sha256": "0" * 64,
             "target_sha256": "a" * 64, "suite_seq": 999,
         })
@@ -487,6 +461,17 @@ class FleetStressTests(unittest.TestCase):
             body={"req_id": sr["id"], "mode": "single"},
         )
         self.assertEqual(c_sr, 403)
+        _, sw_own = _http(self.base_url + "/requests", method="POST", body={
+            "repo": "org/repo-01", "action": "suite.switch",
+            "target_path": "zreflect/SEAL.json", "prev_sha256": "0" * 64,
+            "target_sha256": "c" * 64, "suite_seq": 999,
+        })
+        c_sw_del, _ = _http(
+            self.base_url + "/api/decide", method="POST",
+            headers={"Authorization": f"Bearer {scoped_tok}"},
+            body={"req_id": sw_own["id"], "mode": "delegate_30m"},
+        )
+        self.assertEqual(c_sw_del, 403)
 
         # 6. Float suite_seq, empty /api/revoke, Transfer-Encoding: chunked, and CSRF cross-origin checks
         c_flt, _ = _http(self.base_url + "/requests", method="POST", body={

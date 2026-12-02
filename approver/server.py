@@ -11,7 +11,7 @@ import ssl
 import urllib.parse
 from typing import Any
 
-from .store import NON_DELEGABLE_ACTIONS, ApproverStore, ForbiddenError, SuiteSeqConflictError, can_access_repo
+from .store import NON_DELEGABLE_ACTIONS, ApproverStore, ForbiddenError, can_access_repo
 
 
 def _render_login(error: str = "") -> str:
@@ -352,9 +352,6 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         except ValueError as exc:
             self._json(400, {"error": "bad_request", "detail": str(exc)})
             return
-        except SuiteSeqConflictError as exc:
-            self._json(409, {"error": "suite_seq_conflict", "detail": str(exc)})
-            return
         self._json(201 if is_new else 200, req)
 
     def _post_login(self, raw: str) -> None:
@@ -456,8 +453,6 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
             self._json(400, {"error": err_code, "detail": str(exc)})
         except ForbiddenError as exc:
             self._json(403, {"error": "forbidden", "detail": str(exc)})
-        except SuiteSeqConflictError as exc:
-            self._json(409, {"error": "suite_seq_conflict", "detail": str(exc)})
         except KeyError:
             self._json(404, {"error": "not_found"})
 

@@ -8,7 +8,7 @@ Einfacht protects two things, and both end at one private key held by this servi
 
 | Protected | Mechanism | Needs an approver signature to change |
 |---|---|---|
-| The official suite (`zreflect/`) | `SEAL.json` lists the sha256 of every file. `SUITE.sig` is a signed `suite.release` receipt carrying `suite_seq` and the tree hash. | A new release. `suite_seq` cannot go backwards. |
+| The official suite (`zreflect/`) | `SEAL.json` lists the sha256 of every file. Upstream releases are verified offline or via `gh attestation verify` against `SUITE.sig.jsonl` and pinned `(upstream_repo, upstream_workflow, upstream_ref)`. | Local source/branch changes via `suite.switch` (non-delegable). |
 | The consumer repo's own files | `ANCHORS.json` pins `reflect-local/*.py`, policy JSONs such as `secrets.json`, `knobs.json`, the list of disabled gates, `questions/*.md` and the `PRINCIPLES.md` hash. | Any change to a pinned file (`seal.core`, `gate.off`, `principles.edit`, `question.*`). |
 
 An agent that edits a sealed or anchored file gets a red gate. The gate turns green again only with a receipt signed by this service. Each receipt binds the `repo` name inside the signature, so a receipt issued for one repo is not valid in another.
@@ -56,7 +56,7 @@ One entry per line. Lines starting with `#` are ignored.
 | `<name>:<repo1,repo2>:<plaintext>` | Scoped approver. |
 | `<name>:<repo1,repo2>:<salt>:<hash>` | Scoped approver, PBKDF2. |
 
-`*` as the repo list means every repo. Only a `*` identity can change keychains, issue tokens, or approve `suite.release`.
+`*` as the repo list means every repo. Only a `*` identity can change keychains or issue tokens.
 
 ## Connect an Einfacht repo
 
@@ -103,7 +103,7 @@ curl -s -X POST -H 'X-Approver-Pass: <passphrase or token>' -H 'Content-Type: ap
 ```
 
 - `Authorization: Bearer <token>` works in place of `X-Approver-Pass`.
-- `delegate_30m` approves the request and any later request with the same repo and action for 30 minutes. It is refused for `suite.release`.
+- `delegate_30m` approves the request and any later request with the same repo and action for 30 minutes. It is refused for `key.rotate` and `suite.switch`.
 - A denied target is refused again for 2 minutes (`approval.request_rejected_duplicate`).
 - Submitting a new version of a pending request supersedes the old one.
 
