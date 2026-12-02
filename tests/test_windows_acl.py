@@ -28,7 +28,9 @@ def _read_win_sddl(path: Path) -> str:
             raise AssertionError(
                 f"icacls /save failed rc={res.returncode} stdout={res.stdout!r} stderr={res.stderr!r}"
             )
-        lines = [ln.strip() for ln in acl_file.read_text(encoding="utf-16").splitlines() if ln.strip()]
+        raw = acl_file.read_bytes()
+        text = raw.decode("utf-16-le").lstrip("\ufeff") if b"\x00" in raw else raw.decode("utf-8", errors="replace")
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         for ln in lines:
             if "D:" in ln:
                 return ln
