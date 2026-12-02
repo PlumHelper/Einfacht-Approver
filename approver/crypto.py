@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import hmac
 import json
 import os
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +23,123 @@ except ImportError:  # pragma: no cover - optional on cryptography < 44
     mldsa = None  # type: ignore[assignment]
 
 _SIG_FIELDS = frozenset({"sig", "pq_sig"})
+WIN_SID_SYSTEM = "*S-1-5-18"
+WIN_SID_ADMINS = "*S-1-5-32-544"
+WIN_SID_USERS = "*S-1-5-32-545"
+
+
+def _resolve_icacls() -> str:
+    sys_root = Path(os.environ.get("SYSTEMROOT") or r"C:\Windows")
+    candidate = sys_root / "System32" / "icacls.exe"
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which("icacls") or "icacls"
+
+
+def is_windows_admin() -> bool:
+    """Return `True` when running on Windows with Administrator or `SYSTEM` privileges."""
+    if os.name != "nt":
+        return False
+    try:
+        shell32 = getattr(ctypes, "windll", None)
+        return bool(shell32 is not None and shell32.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+def build_icacls_command(
+    path: Path,
+    *,
+    is_dir: bool,
+    public_read: bool = False,
+    inherit_users_read: bool = True,
+) -> list[str]:
+    """Build language-neutral `icacls` command isolating `path` to `SYSTEM` and `Administrators`."""
+    perm_admin = "(OI)(CI)F" if is_dir else "F"
+    grants = [f"{WIN_SID_SYSTEM}:{perm_admin}", f"{WIN_SID_ADMINS}:{perm_admin}"]
+    if public_read:
+        perm_user = "(OI)(CI)RX" if (is_dir and inherit_users_read) else ("RX" if is_dir else "R")
+        grants.append(f"{WIN_SID_USERS}:{perm_user}")
+    return [_resolve_icacls(), str(path), "/inheritance:r", "/grant:r", *grants]
+
+
+def restrict_windows_acl(
+    path: Path,
+    *,
+    is_dir: bool | None = None,
+    public_read: bool = False,
+    inherit_users_read: bool = True,
+) -> list[str]:
+    """Run `icacls` to restrict `path` ACLs to language-neutral `SYSTEM` (`*S-1-5-18`) and `Administrators` (`*S-1-5-32-544`)."""
+    dir_mode = path.is_dir() if is_dir is None else is_dir
+    cmd = build_icacls_command(
+        path,
+        is_dir=dir_mode,
+        public_read=public_read,
+        inherit_users_read=inherit_users_read,
+    )
+    res = subprocess.run(cmd, check=False, capture_output=True, text=True)  # noqa: S603
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+        raise PermissionError(f"icacls failed for {path}: {detail}")
+    return cmd
+
+
+def restrict_private_path(path: Path, *, is_dir: bool) -> None:
+    """Enforce owner-only access on `path` (`chmod` on POSIX; `icacls` SID ACL when elevated on Windows)."""
+    if os.name == "nt":
+        if path.exists() and is_windows_admin():
+            restrict_windows_acl(path, is_dir=is_dir)
+        return
+    if path.exists():
+        path.chmod(0o700 if is_dir else 0o600)
+
+
+def _sync_public_pem(src: Path, dst_dir: Path, name: str, hardened: list[Path]) -> None:
+    if not src.is_file():
+        return
+    dst = dst_dir / name
+    dst.write_bytes(src.read_bytes())
+    restrict_windows_acl(dst, is_dir=False, public_read=True)
+    hardened.append(dst)
+
+
+def _harden_items(items: list[tuple[Path | None, bool]], hardened: list[Path]) -> None:
+    for item, is_dir in items:
+        if item is None:
+            continue
+        exists = item.is_dir() if is_dir else item.is_file()
+        if exists:
+            restrict_windows_acl(item, is_dir=is_dir)
+            hardened.append(item)
+
+
+def harden_windows_acl(
+    state_dir: Path,
+    pass_file: Path,
+    *,
+    tls_cert: Path | None = None,
+    tls_key: Path | None = None,
+    pub_dir: Path | None = None,
+) -> list[Path]:
+    """Apply `SYSTEM` + `Administrators` NTFS ACL isolation across Approver config, state, keys, and SQLite files."""
+    if os.name != "nt":
+        raise RuntimeError("--harden-win-acl requires Windows (use chmod 0700/0600 on POSIX)")
+    hardened: list[Path] = []
+    targets: list[tuple[Path | None, bool]] = [(state_dir, True), (pass_file.parent, True)]
+    targets.extend(
+        (state_dir / fname, False)
+        for fname in ("signing_key.pem", "pq_signing_key.pem", "approver.db", "approver.db-wal", "approver.db-shm")
+    )
+    targets.extend([(pass_file, False), (tls_key, False), (tls_cert, False)])
+    _harden_items(targets, hardened)
+    if pub_dir is not None:
+        pub_dir.mkdir(parents=True, exist_ok=True)
+        restrict_windows_acl(pub_dir, is_dir=True, public_read=True, inherit_users_read=False)
+        hardened.append(pub_dir)
+        for name in ("signing_pub.pem", "pq_signing_pub.pem"):
+            _sync_public_pem(state_dir / name, pub_dir, name, hardened)
+    return hardened
 
 
 @dataclass(frozen=True)
@@ -62,8 +182,7 @@ def _write_private_pem(key_path: Path, data: bytes) -> None:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
     finally:
-        if key_path.exists():
-            key_path.chmod(0o600)
+        restrict_private_path(key_path, is_dir=False)
 
 
 def _load_or_create_single_key(
@@ -99,6 +218,7 @@ def _load_or_create_single_key(
 def load_or_create_keypair(state_dir: Path) -> tuple[Any, str, str]:
     """Load or generate primary PEM keypair (plus optional `pq_signing_key.pem`); return `(priv, pub_pem, key_id)`."""
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    restrict_private_path(state_dir, is_dir=True)
     res = _load_or_create_single_key(
         state_dir / "signing_key.pem", state_dir / "signing_pub.pem", create_if_missing=True
     )

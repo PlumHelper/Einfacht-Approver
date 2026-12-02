@@ -7,11 +7,36 @@ import os
 import ssl
 import sys
 import threading
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from . import crypto
 from .server import create_server
 from .store import ApproverStore
+
+
+def default_paths() -> dict[str, str]:
+    """Return OS-aware default paths (`%PROGRAMDATA%\\einfacht-approver\\{config,state}` on Windows)."""
+    if os.name == "nt":
+        prog = os.environ.get("PROGRAMDATA") or next(
+            (v for k, v in os.environ.items() if k.upper() == "PROGRAMDATA" and v),
+            r"C:\ProgramData",
+        )
+        base = PureWindowsPath((prog or r"C:\ProgramData").strip() or r"C:\ProgramData") / "einfacht-approver"
+        cfg = base / "config"
+        return {
+            "pub_dir": str(base),
+            "tls_cert": str(cfg / "tls.crt"),
+            "tls_key": str(cfg / "tls.key"),
+            "state_dir": str(base / "state"),
+            "pass_file": str(cfg / "admin.pass"),
+        }
+    return {
+        "pub_dir": "/etc/einfacht-approver",
+        "tls_cert": "/etc/einfacht-approver/tls.crt",
+        "tls_key": "/etc/einfacht-approver/tls.key",
+        "state_dir": "/var/lib/einfacht-approver",
+        "pass_file": "/etc/einfacht-approver/admin.pass",
+    }
 
 
 def _run_admin_cmd(args: argparse.Namespace, store: ApproverStore) -> int | None:
@@ -59,16 +84,21 @@ def _serve(args: argparse.Namespace, store: ApproverStore) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    defaults = default_paths()
     parser = argparse.ArgumentParser(description="Einfacht Approver v2 Control Plane")
     parser.add_argument("--host", default=os.environ.get("APPROVER_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("APPROVER_PORT", "18443")))
     parser.add_argument("--tls-host", default=os.environ.get("APPROVER_TLS_HOST", "127.0.0.1"))
     parser.add_argument("--tls-port", type=int, default=int(os.environ.get("APPROVER_TLS_PORT", "0")))
-    parser.add_argument("--tls-cert", default=os.environ.get("APPROVER_TLS_CERT", "/etc/einfacht-approver/tls.crt"))
-    parser.add_argument("--tls-key", default=os.environ.get("APPROVER_TLS_KEY", "/etc/einfacht-approver/tls.key"))
-    parser.add_argument("--state-dir", default=os.environ.get("APPROVER_STATE_DIR", "/var/lib/einfacht-approver"))
-    parser.add_argument("--pass-file", default=os.environ.get("APPROVER_PASS_FILE", "/etc/einfacht-approver/admin.pass"))
+    parser.add_argument("--tls-cert", default=os.environ.get("APPROVER_TLS_CERT", defaults["tls_cert"]))
+    parser.add_argument("--tls-key", default=os.environ.get("APPROVER_TLS_KEY", defaults["tls_key"]))
+    parser.add_argument("--state-dir", default=os.environ.get("APPROVER_STATE_DIR", defaults["state_dir"]))
+    parser.add_argument("--pass-file", default=os.environ.get("APPROVER_PASS_FILE", defaults["pass_file"]))
+    parser.add_argument("--pub-dir", default=os.environ.get("APPROVER_PUB_DIR", defaults["pub_dir"]),
+                        help="Windows public key install directory for --harden-win-acl")
     parser.add_argument("--hash-pass", action="store_true", help="Read passphrase from stdin and print PBKDF2 hash")
+    parser.add_argument("--harden-win-acl", action="store_true",
+                        help="Isolate state/config/keys to SYSTEM + Administrators via icacls and publish signing_pub.pem")
     parser.add_argument("--issue-thread-token", nargs=1, metavar="THREAD_ID",
                         help="Issue a bearer token for THREAD_ID (combine with --repos to bind in one step)")
     parser.add_argument("--repos", default="",
@@ -81,6 +111,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.hash_pass:
         pw = sys.stdin.read().rstrip("\r\n")
         print(crypto.hash_passphrase(pw))
+        return 0
+    if args.harden_win_acl:
+        try:
+            paths = crypto.harden_windows_acl(
+                Path(args.state_dir),
+                Path(args.pass_file),
+                tls_cert=Path(args.tls_cert),
+                tls_key=Path(args.tls_key),
+                pub_dir=Path(args.pub_dir),
+            )
+        except (PermissionError, RuntimeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        for p in paths:
+            print(f"hardened: {p}")
         return 0
 
     store = ApproverStore(Path(args.state_dir), Path(args.pass_file))

@@ -111,7 +111,7 @@ class ApproverStore:
         self.state_dir = Path(state_dir)
         self.pass_file = Path(pass_file)
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.state_dir.chmod(0o700)
+        crypto.restrict_private_path(self.state_dir, is_dir=True)
         self.db_path = self.state_dir / "approver.db"
         self.priv: Any
         self.pub_pem_str: str
@@ -168,7 +168,7 @@ class ApproverStore:
             with contextlib.suppress(sqlite3.OperationalError):
                 c.execute("ALTER TABLE thread_tokens ADD COLUMN token_plain TEXT NOT NULL DEFAULT ''")
             if self.db_path.is_file():
-                self.db_path.chmod(0o600)
+                crypto.restrict_private_path(self.db_path, is_dir=False)
 
     def close_thread_conn(self) -> None:
         """Close thread-local SQLite connection if open."""
