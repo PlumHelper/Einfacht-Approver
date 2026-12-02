@@ -166,17 +166,25 @@ class FleetStressTests(unittest.TestCase):
         )
         self.assertEqual(code_del, 403)
 
-        # key.rotate also cannot create delegate_30m delegations
-        _, kr = _http(self.base_url + "/requests", method="POST", body={
-            "repo": "org/repo-01", "action": "key.rotate",
-            "target_path": "ANCHORS.json", "prev_sha256": "a" * 64, "target_sha256": "b" * 64,
-        })
-        code_kr_del, _ = _http(
-            self.base_url + "/api/decide", method="POST",
-            headers={"X-Approver-Pass": self.passes["shard_a"][0]},
-            body={"req_id": kr["id"], "mode": "delegate_30m"},
-        )
-        self.assertEqual(code_kr_del, 403)
+        # key.rotate & suite.switch also cannot create delegate_30m delegations
+        for act, tgt in (("key.rotate", "ANCHORS.json"), ("suite.switch", "zreflect/SEAL.json")):
+            _, kr = _http(self.base_url + "/requests", method="POST", body={
+                "repo": "org/repo-01", "action": act,
+                "target_path": tgt, "prev_sha256": "a" * 64, "target_sha256": "b" * 64,
+            })
+            code_kr_del, _ = _http(
+                self.base_url + "/api/decide", method="POST",
+                headers={"X-Approver-Pass": self.passes["shard_a"][0]},
+                body={"req_id": kr["id"], "mode": "delegate_30m"},
+            )
+            self.assertEqual(code_kr_del, 403)
+            _, ok_dec = _http(
+                self.base_url + "/api/decide", method="POST",
+                headers={"X-Approver-Pass": self.passes["shard_a"][0]},
+                body={"req_id": kr["id"], "mode": "single"},
+            )
+            self.assertEqual(ok_dec["receipt"]["action"], act)
+            self.assertIsNone(ok_dec["receipt"].get("delegation_id"))
 
     def test_04_cross_repo_receipt_replay_rejected(self) -> None:
         same_prev, same_target = "1" * 64, "2" * 64

@@ -11,7 +11,7 @@ import ssl
 import urllib.parse
 from typing import Any
 
-from .store import ApproverStore, ForbiddenError, SuiteSeqConflictError, can_access_repo
+from .store import NON_DELEGABLE_ACTIONS, ApproverStore, ForbiddenError, SuiteSeqConflictError, can_access_repo
 
 
 def _render_login(error: str = "") -> str:
@@ -107,7 +107,7 @@ def _render_dashboard(store: ApproverStore, allowed_repos: frozenset[str], appro
     for r in pending:
         suite_line = f" · seq: <code>{r['suite_seq']}</code>" if r.get("suite_seq") is not None else ""
         deleg_btn = (
-            "" if r["action"] in ("suite.release", "key.rotate")
+            "" if r["action"] in NON_DELEGABLE_ACTIONS
             else f"<button name='mode' value='delegate_30m' style='padding:8px 12px'>Delegate 30m ({html.escape(r['action'])})</button>"
         )
         cards.append(
