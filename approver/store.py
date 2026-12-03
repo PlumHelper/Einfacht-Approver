@@ -385,59 +385,128 @@ class ApproverStore:
             (repo, action, now),
         ).fetchone()
 
-    def submit_request(self, body: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-        """Insert or deduplicate a request. Returns `(request_dict, is_new_pending)`."""
-        repo = str(body.get("repo") or "").strip()
+    @staticmethod
+    def _normalize_request_fields(body: dict[str, Any], *, expected_repo: str | None = None) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise ValueError("request item must be an object")
+        repo = str(body.get("repo") or expected_repo or "").strip()
+        if expected_repo is not None and repo != expected_repo:
+            raise ValueError(f"item repo {repo!r} != {expected_repo!r}")
         action = str(body.get("action") or "").strip()
         target_path = str(body.get("target_path") or "").strip()
-        prev_sha = str(body.get("prev_sha256") or "NONE")
         target_sha = str(body.get("target_sha256") or "")
-        suite_seq = self._parse_suite_seq(body.get("suite_seq"))
-        now = int(time.time())
-        key_fields = {
-            "repo": repo, "action": action, "target_path": target_path,
-            "prev": prev_sha, "target": target_sha,
+        if not (repo and action and target_path and target_sha.strip()):
+            raise ValueError("missing required request fields")
+        return {
+            "repo": repo,
+            "action": action,
+            "target_path": target_path,
+            "prev": str(body.get("prev_sha256") or "NONE"),
+            "target": target_sha,
+            "agent_id": str(body.get("agent_id") or "agent"),
+            "diff_summary": str(body.get("diff_summary") or "")[:16000],
+            "target_content": str(body.get("target_content") or "")[:32000],
+            "suite_seq": ApproverStore._parse_suite_seq(body.get("suite_seq")),
         }
 
+    def _submit_one_in_tx(self, c: sqlite3.Connection, fields: dict[str, Any],
+                           now: int) -> tuple[dict[str, Any], bool, bool]:
+        """Insert or reuse one request in an active tx. Returns `(row_dict, is_new_pending, was_inserted)`."""
+        suite_seq = fields["suite_seq"]
+        key_fields = {
+            "repo": fields["repo"], "action": fields["action"], "target_path": fields["target_path"],
+            "prev": fields["prev"], "target": fields["target"],
+        }
+        reused = self._reuse_existing_in_tx(c, key_fields, suite_seq, now)
+        if reused is not None:
+            return reused[0], reused[1], False
+
+        cnt_row = c.execute("SELECT last_seq FROM repo_counters WHERE repo=?", (fields["repo"],)).fetchone()
+        next_num = (int(cnt_row["last_seq"]) if cnt_row else 0) + 1
+        c.execute("INSERT OR REPLACE INTO repo_counters(repo, last_seq) VALUES(?,?)", (fields["repo"], next_num))
+        req_id, display_id = f"req-{uuid.uuid4().hex[:12]}", f"{fields['repo']}#{next_num}"
+
+        status, decided_by, decided_at, receipt = "pending", "", None, None
+        deleg = self._active_delegation(c, fields["repo"], fields["action"], now)
+        if deleg is not None:
+            status, decided_by, decided_at = "approved_delegated", str(deleg["approver"]), now
+            receipt = self._sign_req_receipt(
+                {"id": req_id, "repo": fields["repo"], "action": fields["action"],
+                 "target_path": fields["target_path"], "prev_sha256": fields["prev"],
+                 "target_sha256": fields["target"], "suite_seq": suite_seq},
+                decided_by=decided_by, delegation_id=str(deleg["id"]),
+            )
+
+        c.execute(
+            """INSERT INTO requests(
+                   id, display_id, repo, agent_id, action, target_path,
+                   prev_sha256, target_sha256, diff_summary, target_content,
+                   suite_seq, status, deny_reason, decided_by, receipt_json,
+                   created_at, decided_at
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (req_id, display_id, fields["repo"], fields["agent_id"], fields["action"], fields["target_path"],
+             fields["prev"], fields["target"], fields["diff_summary"], fields["target_content"],
+             suite_seq, status, "", decided_by,
+             json.dumps(receipt) if receipt else None, now, decided_at),
+        )
+        row = c.execute("SELECT * FROM requests WHERE id=?", (req_id,)).fetchone()
+        return self._row_to_dict(row), (status == "pending"), True
+
+    def submit_request(self, body: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Insert or deduplicate a request. Returns `(request_dict, is_new_pending)`."""
+        fields = self._normalize_request_fields(body)
+        now = int(time.time())
         with self._tx() as c:
-            reused = self._reuse_existing_in_tx(c, key_fields, suite_seq, now)
-            if reused is not None:
-                return reused
-
-            cnt_row = c.execute("SELECT last_seq FROM repo_counters WHERE repo=?", (repo,)).fetchone()
-            next_num = (int(cnt_row["last_seq"]) if cnt_row else 0) + 1
-            c.execute("INSERT OR REPLACE INTO repo_counters(repo, last_seq) VALUES(?,?)", (repo, next_num))
-            req_id, display_id = f"req-{uuid.uuid4().hex[:12]}", f"{repo}#{next_num}"
-
-            status, decided_by, decided_at, receipt = "pending", "", None, None
-            deleg = self._active_delegation(c, repo, action, now)
-            if deleg is not None:
-                status, decided_by, decided_at = "approved_delegated", str(deleg["approver"]), now
-                receipt = self._sign_req_receipt(
-                    {"id": req_id, "repo": repo, "action": action, "target_path": target_path,
-                     "prev_sha256": prev_sha, "target_sha256": target_sha, "suite_seq": suite_seq},
-                    decided_by=decided_by, delegation_id=str(deleg["id"]),
+            req, is_new, inserted = self._submit_one_in_tx(c, fields, now)
+            if inserted:
+                self._supersede_pending_in_tx(
+                    c, repo=fields["repo"], action=fields["action"], target_path=fields["target_path"],
+                    req_id=req["id"], display_id=req["display_id"], now=now,
                 )
+            return req, is_new
 
-            c.execute(
-                """INSERT INTO requests(
-                       id, display_id, repo, agent_id, action, target_path,
-                       prev_sha256, target_sha256, diff_summary, target_content,
-                       suite_seq, status, deny_reason, decided_by, receipt_json,
-                       created_at, decided_at
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (req_id, display_id, repo, str(body.get("agent_id") or "agent"), action, target_path,
-                 prev_sha, target_sha, str(body.get("diff_summary") or "")[:16000],
-                 str(body.get("target_content") or "")[:32000],
-                 suite_seq, status, "", decided_by,
-                 json.dumps(receipt) if receipt else None, now, decided_at),
+    def _refresh_superseded_results(self, c: sqlite3.Connection, results: list[dict[str, Any]],
+                                    keep_set: set[str]) -> None:
+        for idx, item_res in enumerate(results):
+            if item_res["status"] == "pending" and item_res["id"] not in keep_set:
+                refreshed = c.execute("SELECT * FROM requests WHERE id=?", (item_res["id"],)).fetchone()
+                if refreshed is not None:
+                    results[idx] = self._row_to_dict(refreshed)
+
+    def reconcile_requests(self, repo: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """Atomically reconcile a repo's pending queue to `items`, preserving matching pending/approved/denied rows."""
+        rname = str(repo or "").strip()
+        if not rname:
+            raise ValueError("missing repo")
+        if not isinstance(items, list):
+            raise ValueError("items must be a list")
+        normalized = [self._normalize_request_fields(item, expected_repo=rname) for item in items]
+        now = int(time.time())
+        with self._tx() as c:
+            keep_pending: dict[tuple[str, str], str] = {}
+            results: list[dict[str, Any]] = []
+            created_count = 0
+            for fields in normalized:
+                req, is_new, _inserted = self._submit_one_in_tx(c, fields, now)
+                tkey = (fields["action"], fields["target_path"])
+                if req["status"] == "pending":
+                    keep_pending[tkey] = str(req["id"])
+                else:
+                    keep_pending.pop(tkey, None)
+                if is_new:
+                    created_count += 1
+                results.append(req)
+            keep_set = set(keep_pending.values())
+            superseded_count = self._supersede_orphans_in_tx(
+                c, repo=rname, keep_pending_ids=keep_set, now=now,
             )
-            self._supersede_pending_in_tx(
-                c, repo=repo, action=action, target_path=target_path,
-                req_id=req_id, display_id=display_id, now=now,
-            )
-            row = c.execute("SELECT * FROM requests WHERE id=?", (req_id,)).fetchone()
-            return self._row_to_dict(row), (status == "pending")
+            self._refresh_superseded_results(c, results, keep_set)
+            return {
+                "repo": rname,
+                "results": results,
+                "superseded_count": superseded_count,
+                "created_count": created_count,
+            }
 
     @staticmethod
     def _receipt_body(rec: dict[str, Any]) -> dict[str, Any]:
@@ -488,6 +557,28 @@ class ApproverStore:
                WHERE repo=? AND action=? AND target_path=? AND status='pending' AND id != ?""",
             (sup_reason, now, repo, action, target_path, req_id),
         )
+
+    @staticmethod
+    def _supersede_orphans_in_tx(c: sqlite3.Connection, *, repo: str,
+                                  keep_pending_ids: set[str], now: int) -> int:
+        if keep_pending_ids:
+            placeholders = ",".join("?" for _ in keep_pending_ids)
+            cur = c.execute(
+                f"""UPDATE requests
+                    SET status='superseded', deny_reason='withdrawn by reconcile',
+                        decided_by='system:reconcile', decided_at=?
+                    WHERE repo=? AND status='pending' AND id NOT IN ({placeholders})""",  # noqa: S608 - fixed fragment, bound values
+                [now, repo, *sorted(keep_pending_ids)],
+            )
+        else:
+            cur = c.execute(
+                """UPDATE requests
+                   SET status='superseded', deny_reason='withdrawn by reconcile',
+                       decided_by='system:reconcile', decided_at=?
+                   WHERE repo=? AND status='pending'""",
+                (now, repo),
+            )
+        return cur.rowcount
 
     def get_request(self, key: str) -> dict[str, Any] | None:
         c = self._conn()

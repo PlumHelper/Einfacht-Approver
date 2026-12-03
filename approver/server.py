@@ -328,15 +328,9 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.parse_qs(raw)
         return {k: v[0] for k, v in parsed.items() if v}
 
-    def _post_submit(self, raw: str) -> None:
-        try:
-            body = json.loads(raw or "{}")
-        except ValueError:
-            self._json(400, {"error": "bad_json"})
-            return
+    def _validate_submit_item(self, body: Any) -> tuple[str, str] | None:
         if not isinstance(body, dict) or not all(str(body.get(k) or "").strip() for k in ("repo", "action", "target_path", "target_sha256")):
-            self._json(400, {"error": "missing_fields"})
-            return
+            return ("missing_fields", "")
         if body.get("action") in ("question.create", "question.modify"):
             tc = str(body.get("target_content") or "")
             m = re.search(r"^\*\*Settling:\*\*\s*(.+)$", tc, re.MULTILINE)
@@ -344,15 +338,60 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
                 cmd = m.group(1).split(" -- ")[0].strip()
                 stripped = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", " ", cmd).replace("||", " ")
                 if "|" in stripped and not re.search(r"(?:pipefail|\btest\s+-[fde]|(?:\[\[|\[)\s+-[fde]\s)", cmd):
-                    self._json(400, {"error": "bare_pipe_unprotected",
-                                     "detail": "Settling cmd uses unprotected bare pipe; add pipefail or test -f guard"})
-                    return
+                    return ("bare_pipe_unprotected", "Settling cmd uses unprotected bare pipe; add pipefail or test -f guard")
+        return None
+
+    def _post_submit(self, raw: str) -> None:
+        try:
+            body = json.loads(raw or "{}")
+        except ValueError:
+            self._json(400, {"error": "bad_json"})
+            return
+        err = self._validate_submit_item(body)
+        if err:
+            code, detail = err
+            self._json(400, {"error": code, **({"detail": detail} if detail else {})})
+            return
         try:
             req, is_new = self.store.submit_request(body)
         except ValueError as exc:
             self._json(400, {"error": "bad_request", "detail": str(exc)})
             return
         self._json(201 if is_new else 200, req)
+
+    def _post_reconcile(self, raw: str) -> None:
+        try:
+            body = json.loads(raw or "{}")
+        except ValueError:
+            self._json(400, {"error": "bad_json"})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"error": "bad_request", "detail": "body must be an object"})
+            return
+        repo = str(body.get("repo") or "").strip()
+        items = body.get("items")
+        if not repo or not isinstance(items, list):
+            self._json(400, {"error": "missing_fields"})
+            return
+        norm_items: list[dict[str, Any]] = []
+        for raw_item in items:
+            if not isinstance(raw_item, dict):
+                self._json(400, {"error": "bad_request", "detail": "each item must be an object"})
+                return
+            item = dict(raw_item)
+            item.setdefault("repo", repo)
+            err = self._validate_submit_item(item)
+            if err:
+                code, detail = err
+                self._json(400, {"error": code, **({"detail": detail} if detail else {})})
+                return
+            norm_items.append(item)
+        try:
+            res = self.store.reconcile_requests(repo, norm_items)
+        except ValueError as exc:
+            self._json(400, {"error": "bad_request", "detail": str(exc)})
+            return
+        self._json(200, res)
 
     def _post_login(self, raw: str) -> None:
         data = self._parse_json_or_form(raw)
@@ -491,11 +530,14 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         raw = self._read_body()
         if raw is None:
             return
-        if path == "/logout":
-            self._post_logout()
-            return
-        if path in ("/requests", "/login"):
-            self._post_submit(raw) if path == "/requests" else self._post_login(raw)
+        direct = {
+            "/logout": lambda _r: self._post_logout(),
+            "/requests": self._post_submit,
+            "/requests/reconcile": self._post_reconcile,
+            "/login": self._post_login,
+        }
+        if path in direct:
+            direct[path](raw)
         elif path in ("/api/keychain/bind", "/keychain", "/api/keychain/unbind", "/keychain/unbind"):
             self._post_keychain(path, raw)
         elif path in ("/api/decide", "/approve", "/api/decide-batch", "/api/withdraw"):

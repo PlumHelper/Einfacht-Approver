@@ -376,6 +376,58 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
             h_srv.server_close()
             h_store.close()
 
+    def test_submit_cli_reconcile_e2e_preserves_ids_and_sweeps_reverted(self) -> None:
+        import subprocess
+
+        import trust  # type: ignore[import-not-found]
+
+        root = Path(self.tmp.name)
+        repo_dir = root / "reconcile-cli"
+        shutil.copytree(EINFACHT_ZREFLECT, repo_dir / "zreflect",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copy2(EINFACHT_ROOT / "ruff.toml", repo_dir / "ruff.toml")
+        (repo_dir / "questions").mkdir()
+        q1 = repo_dir / "questions" / "01-a.md"
+        q2 = repo_dir / "questions" / "02-b.md"
+        q1.write_text("# A\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n", encoding="utf-8")
+        q2.write_text("# B\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n", encoding="utf-8")
+        trust.reseal(["zreflect/trust.py"], force_all=True, root=str(repo_dir), zdir=str(repo_dir / "zreflect"))
+        genv = {**os.environ, "EINFACHT_APPROVER_URL": self.base_url, "GIT_CONFIG_GLOBAL": "/dev/null"}
+        subprocess.run(["git", "init", "-q", str(repo_dir)], check=True, env=genv)
+        subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@e.com"], check=True, env=genv)
+        subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "t"], check=True, env=genv)
+        trust.init_anchors(str(repo_dir), pub_b64=self.store.key_info()[0])
+        anc_repo = trust.load_anchors(str(repo_dir))["repo"]
+        subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, env=genv)
+        subprocess.run(["git", "-C", str(repo_dir), "commit", "-qm", "init"], check=True, env=genv)
+
+        # Modify q1 and q2 -> submit creates two pending requests
+        q1.write_text("# A v2\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n", encoding="utf-8")
+        q2.write_text("# B v2\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n", encoding="utf-8")
+        r1 = subprocess.run([sys.executable, "zreflect/trust.py", "--submit"], cwd=repo_dir, env=genv,
+                            capture_output=True, text=True, check=False)
+        self.assertEqual(r1.returncode, 1, r1.stderr + r1.stdout)
+        pend1 = self.store.list_requests(frozenset({"*"}), status="pending")
+        q1_rec = next(p for p in pend1 if p["repo"] == anc_repo and p["target_path"] == "questions/01-a.md")
+        q2_rec = next(p for p in pend1 if p["repo"] == anc_repo and p["target_path"] == "questions/02-b.md")
+
+        # Revert q2 locally -> re-run --submit -> q1 keeps exact id & display_id; q2 becomes superseded
+        subprocess.run(["git", "-C", str(repo_dir), "checkout", "--", "questions/02-b.md"], check=True, env=genv)
+        r2 = subprocess.run([sys.executable, "zreflect/trust.py", "--submit"], cwd=repo_dir, env=genv,
+                            capture_output=True, text=True, check=False)
+        self.assertEqual(r2.returncode, 1, r2.stderr + r2.stdout)
+        pend2 = [p for p in self.store.list_requests(frozenset({"*"}), status="pending") if p["repo"] == anc_repo]
+        self.assertEqual([(p["id"], p["display_id"]) for p in pend2], [(q1_rec["id"], q1_rec["display_id"])])
+        self.assertEqual(self.store.get_request(q2_rec["id"])["status"], "superseded")  # type: ignore[index]
+
+        # Revert q1 too -> --submit returns 0 and sweeps q1 pending zombie cleanly
+        subprocess.run(["git", "-C", str(repo_dir), "checkout", "--", "questions/01-a.md"], check=True, env=genv)
+        r3 = subprocess.run([sys.executable, "zreflect/trust.py", "--submit"], cwd=repo_dir, env=genv,
+                            capture_output=True, text=True, check=False)
+        self.assertEqual(r3.returncode, 0, r3.stderr + r3.stdout)
+        pend3 = [p for p in self.store.list_requests(frozenset({"*"}), status="pending") if p["repo"] == anc_repo]
+        self.assertEqual(pend3, [])
+
 
 if __name__ == "__main__":
     unittest.main()

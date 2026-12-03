@@ -302,6 +302,76 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
                 self.assertEqual(cli_main(["--hash-pass"]), 0)
             self.assertEqual(verify_passphrase(buf.getvalue(), "my-pw"), ("admin", frozenset({"*"})))
 
+    def test_reconcile_requests_sweeps_orphans_preserves_ids_and_other_statuses(self) -> None:
+        hdr_a = {"Authorization": f"Bearer {self.tok_a}"}
+        hdr_b = {"Authorization": f"Bearer {self.tok_b}"}
+
+        # Denied, approved, and cross-repo pending requests must all survive reconcile untouched
+        _, r_denied = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "gate.off", "target_path": "knobs.json",
+            "prev_sha256": "k0", "target_sha256": "badk",
+        })
+        self.assertEqual(_http(self.url + "/api/decide", method="POST", headers=hdr_a,
+                               body={"req_id": r_denied["id"], "mode": "deny", "deny_reason": "nope"})[0], 200)
+
+        _, r_ok = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "seal.core", "target_path": "reflect-local/hook.py",
+            "prev_sha256": "h0", "target_sha256": "h1",
+        })
+        self.assertEqual(_http(self.url + "/api/decide", method="POST", headers=hdr_a,
+                               body={"req_id": r_ok["id"], "mode": "single"})[0], 200)
+
+        _, r_other = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-b", "action": "gate.off", "target_path": "knobs.json",
+            "prev_sha256": "o0", "target_sha256": "o1",
+        })
+
+        # Initial pending queue for org/repo-a: A (q1), B (q2), plus same-target action seal.core on SEAL.json
+        item_a = {"action": "question.modify", "target_path": "questions/01.md", "prev_sha256": "q1a", "target_sha256": "q1b"}
+        item_b = {"action": "question.modify", "target_path": "questions/02.md", "prev_sha256": "q2a", "target_sha256": "q2b"}
+        item_seal = {"action": "seal.core", "target_path": "zreflect/SEAL.json", "prev_sha256": "s1", "target_sha256": "s2"}
+        c1, rec1 = _http(self.url + "/requests/reconcile", method="POST",
+                         body={"repo": "org/repo-a", "items": [item_a, item_b, item_seal]})
+        self.assertEqual(c1, 200)
+        self.assertEqual(rec1["created_count"], 3)
+        a_id, a_disp = rec1["results"][0]["id"], rec1["results"][0]["display_id"]
+        b_id, seal_id = rec1["results"][1]["id"], rec1["results"][2]["id"]
+
+        # Reconcile invalid batch upfront -> 400 with ZERO mutations to queue
+        bad_q = {"action": "question.create", "target_path": "questions/03.md", "prev_sha256": "NONE",
+                 "target_sha256": "q3", "target_content": "**Settling:** python3 x | grep y\n"}
+        c_bad, err_bad = _http(self.url + "/requests/reconcile", method="POST",
+                               body={"repo": "org/repo-a", "items": [{"action": "gate.off", "target_path": "x.py",
+                                                                        "prev_sha256": "on", "target_sha256": "off"}, bad_q]})
+        self.assertEqual(c_bad, 400)
+        self.assertEqual(err_bad["error"], "bare_pipe_unprotected")
+        _, pend_unchanged = _http(self.url + "/api/pending", headers=hdr_a)
+        self.assertEqual({x["id"] for x in pend_unchanged["requests"]}, {a_id, b_id, seal_id})
+
+        # Revert B locally, switch zreflect/SEAL.json action seal.core -> suite.switch, add C, and re-submit denied knobs
+        item_sw = {"action": "suite.switch", "target_path": "zreflect/SEAL.json", "prev_sha256": "s1", "target_sha256": "sw2"}
+        item_c = {"action": "question.create", "target_path": "questions/03.md", "prev_sha256": "NONE", "target_sha256": "q3b"}
+        item_den = {"action": "gate.off", "target_path": "knobs.json", "prev_sha256": "k0", "target_sha256": "badk"}
+        c2, rec2 = _http(self.url + "/requests/reconcile", method="POST",
+                         body={"repo": "org/repo-a", "items": [item_a, item_sw, item_c, item_den]})
+        self.assertEqual(c2, 200)
+        self.assertEqual(rec2["results"][0]["id"], a_id)
+        self.assertEqual(rec2["results"][0]["display_id"], a_disp)
+        self.assertEqual(rec2["results"][3]["status"], "rejected_duplicate")
+        self.assertEqual(rec2["superseded_count"], 2)
+
+        self.assertEqual(_http(self.url + f"/requests/{b_id}", headers=hdr_a)[1]["status"], "superseded")
+        self.assertEqual(_http(self.url + f"/requests/{seal_id}", headers=hdr_a)[1]["status"], "superseded")
+        self.assertEqual(_http(self.url + f"/requests/{r_denied['id']}", headers=hdr_a)[1]["status"], "denied")
+
+        # Empty reconcile wipes remaining pending for repo-a, preserving approved receipts and repo-b pending
+        c3, rec3 = _http(self.url + "/requests/reconcile", method="POST", body={"repo": "org/repo-a", "items": []})
+        self.assertEqual(c3, 200)
+        self.assertEqual(rec3["superseded_count"], 3)
+        self.assertEqual(_http(self.url + "/api/pending", headers=hdr_a)[1]["requests"], [])
+        self.assertEqual([x["id"] for x in _http(self.url + "/api/pending", headers=hdr_b)[1]["requests"]], [r_other["id"]])
+        self.assertEqual(len(_http(self.url + "/receipts?repo=org/repo-a")[1]["receipts"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

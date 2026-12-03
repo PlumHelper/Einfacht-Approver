@@ -190,12 +190,13 @@ class FleetStressTests(unittest.TestCase):
         _, pub_resp = _http(self.base_url + "/pubkey")
         pub_pem = pub_resp["public_key_pem"]
 
+        sig_fn = getattr(trust, "verify_signature", None) or trust.ed25519_verify
         self.assertEqual(
             trust_core.verify_receipt(
                 rec_a, repo_name="org/repo-01", action="seal.core",
                 target="reflect-local/measure_app.py",
                 prev_sha256=same_prev, target_sha256=same_target,
-                pub_b64=pub_pem, verify_sig_fn=trust.ed25519_verify,
+                pub_b64=pub_pem, verify_sig_fn=sig_fn,
             ),
             [],
         )
@@ -203,7 +204,7 @@ class FleetStressTests(unittest.TestCase):
             rec_a, repo_name="org/repo-02", action="seal.core",
             target="reflect-local/measure_app.py",
             prev_sha256=same_prev, target_sha256=same_target,
-            pub_b64=pub_pem, verify_sig_fn=trust.ed25519_verify,
+            pub_b64=pub_pem, verify_sig_fn=sig_fn,
         )
         self.assertEqual([p.code for p in replay_probs], ["approval.scope_mismatch"])
 
