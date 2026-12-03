@@ -8,7 +8,9 @@ import hmac
 import json
 import os
 import shutil
+import stat
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,9 +38,14 @@ def _resolve_icacls() -> str:
     return shutil.which("icacls") or "icacls"
 
 
+def is_windows_os() -> bool:
+    """Return `True` on Windows (`os.name == 'nt'`)."""
+    return os.name == "nt"
+
+
 def is_windows_admin() -> bool:
     """Return `True` when running on Windows with Administrator or `SYSTEM` privileges."""
-    if os.name != "nt":
+    if not is_windows_os():
         return False
     try:
         shell32 = getattr(ctypes, "windll", None)
@@ -63,6 +70,78 @@ def build_icacls_command(
     return [_resolve_icacls(), str(path), "/inheritance:r", "/grant:r", *grants]
 
 
+def _parse_sddl_trustees(sddl: str) -> set[str]:
+    if "D:" not in sddl:
+        return set()
+    dacl_only = sddl.split("D:", 1)[1].split("S:", 1)[0]
+    trustees: set[str] = set()
+    for idx in range(len(dacl_only)):
+        if dacl_only[idx] != "(":
+            continue
+        end = dacl_only.find(")", idx + 1)
+        if end < 0:
+            break
+        parts = dacl_only[idx + 1:end].split(";")
+        if len(parts) >= 6 and parts[5]:
+            trustees.add(parts[5].strip())
+    return trustees
+
+
+_SDDL_ALIAS_TO_SID = {
+    "WD": "S-1-1-0",
+    "AU": "S-1-5-11",
+    "BU": "S-1-5-32-545",
+    "BG": "S-1-5-32-546",
+    "PU": "S-1-5-32-547",
+    "OW": "S-1-3-4",
+    "CO": "S-1-3-0",
+    "CG": "S-1-3-1",
+    "IU": "S-1-5-4",
+    "NU": "S-1-5-2",
+    "SU": "S-1-5-6",
+    "AN": "S-1-5-7",
+    "LS": "S-1-5-19",
+    "NS": "S-1-5-20",
+    "PS": "S-1-5-10",
+    "RC": "S-1-5-12",
+    "WR": "S-1-5-33",
+    "RD": "S-1-5-32-555",
+    "AC": "S-1-15-2-1",
+}
+
+
+def _read_icacls_trustees(icacls_exe: str, path: Path) -> set[str] | None:
+    with tempfile.TemporaryDirectory() as td:
+        acl_file = Path(td) / "acl.txt"
+        save_res = subprocess.run([icacls_exe, str(path), "/save", str(acl_file)], check=False, capture_output=True, text=True)  # noqa: S603
+        if save_res.returncode != 0:
+            detail = (save_res.stderr or save_res.stdout or f"rc={save_res.returncode}").strip()
+            raise PermissionError(f"icacls /save failed for {path}: {detail}")
+        if not acl_file.is_file():
+            return None
+        raw = acl_file.read_bytes()
+        text = raw.decode("utf-16-le").lstrip("\ufeff") if b"\x00" in raw else raw.decode("utf-8", errors="replace")
+        for ln in text.splitlines():
+            if "D:" in ln:
+                return _parse_sddl_trustees(ln)
+    return set()
+
+
+def _extra_remove_sids(icacls_exe: str, path: Path, allowed: set[str]) -> list[str]:
+    trustees = _read_icacls_trustees(icacls_exe, path)
+    if trustees is None:
+        return []
+    targets: list[str] = []
+    for tr in sorted(trustees - allowed):
+        if tr.startswith("S-1-"):
+            targets.append(f"*{tr}")
+        elif tr in _SDDL_ALIAS_TO_SID:
+            targets.append(f"*{_SDDL_ALIAS_TO_SID[tr]}")
+        else:
+            raise PermissionError(f"unrecognized ACL trustee {tr!r} on {path}")
+    return targets
+
+
 def restrict_windows_acl(
     path: Path,
     *,
@@ -82,23 +161,32 @@ def restrict_windows_acl(
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
         raise PermissionError(f"icacls failed for {path}: {detail}")
-    if not public_read:
-        prune_cmd = [cmd[0], str(path), "/remove", "*S-1-3-4", WIN_SID_USERS, "*S-1-5-11", "*S-1-1-0"]
-        rem = subprocess.run(prune_cmd, check=False, capture_output=True, text=True)  # noqa: S603
-        if rem.returncode != 0:
-            detail = (rem.stderr or rem.stdout or f"rc={rem.returncode}").strip()
-            raise PermissionError(f"icacls remove failed for {path}: {detail}")
+    allowed = {"SY", "S-1-5-18", "BA", "S-1-5-32-544", "LA"}
+    if public_read:
+        allowed |= {"BU", "S-1-5-32-545"}
+    base_remove = ["*S-1-3-4", "*S-1-5-11", "*S-1-1-0"] if public_read else ["*S-1-3-4", WIN_SID_USERS, "*S-1-5-11", "*S-1-1-0"]
+    extra = _extra_remove_sids(cmd[0], path, allowed)
+    remove_sids = list(dict.fromkeys([*base_remove, *extra]))
+    rem = subprocess.run([cmd[0], str(path), "/remove", *remove_sids], check=False, capture_output=True, text=True)  # noqa: S603
+    if rem.returncode != 0:
+        detail = (rem.stderr or rem.stdout or f"rc={rem.returncode}").strip()
+        raise PermissionError(f"icacls remove failed for {path}: {detail}")
+    post = _read_icacls_trustees(cmd[0], path)
+    if post is not None and not post.issubset(allowed):
+        raise PermissionError(f"unexpected ACL trustees remain on {path}: {sorted(post - allowed)}")
     return cmd
 
 
 def restrict_private_path(path: Path, *, is_dir: bool) -> None:
     """Enforce owner-only access on `path` (`chmod` on POSIX; `icacls` SID ACL when elevated on Windows)."""
-    if os.name == "nt":
+    if is_windows_os():
         if path.exists() and is_windows_admin():
             restrict_windows_acl(path, is_dir=is_dir)
         return
     if path.exists():
-        path.chmod(0o700 if is_dir else 0o600)
+        want = 0o700 if is_dir else 0o600
+        if stat.S_IMODE(path.stat().st_mode) != want:
+            path.chmod(want)
 
 
 def _sync_public_pem(src: Path, dst_dir: Path, name: str, hardened: list[Path]) -> None:
@@ -252,9 +340,19 @@ def sign_receipt(priv: Any, payload: dict[str, Any], pq_priv: Any = None) -> dic
     return out
 
 
+def norm_content_sha256(text: str) -> str:
+    """Return normalized-LF SHA-256 hex digest matching Einfacht's `_sha256_norm_file`."""
+    return hashlib.sha256(text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")).hexdigest()
+
+
+def pass_entry_digest(approver: str, salt_hex: str, secret_or_dk: str, is_plain: bool) -> str:
+    """Return a non-secret digest identifying an `admin.pass` entry for session invalidation."""
+    return hashlib.sha256(f"{approver}\0{salt_hex}\0{secret_or_dk}\0{int(is_plain)}".encode()).hexdigest()
+
+
 def hash_passphrase(passphrase: str, salt: bytes | None = None) -> str:
-    """Return `salt_hex:dk_hex` PBKDF2-HMAC-SHA256 digest."""
-    s = salt if salt is not None else hashlib.sha256(passphrase.encode("utf-8")).digest()[:16]
+    """Return `salt_hex:dk_hex` PBKDF2-HMAC-SHA256 digest using a random CSPRNG salt by default."""
+    s = salt if salt is not None else os.urandom(16)
     dk = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), s, 200_000)
     return f"{s.hex()}:{dk.hex()}"
 
@@ -280,15 +378,15 @@ def parse_pass_entries(raw: str) -> dict[str, tuple[frozenset[str], str, str, bo
     return out
 
 
-def verify_passphrase(raw_entries: str, passphrase: str) -> tuple[str, frozenset[str]] | None:
-    """Verify `passphrase` against `admin.pass` contents; return `(approver, allowed_repos)`."""
+def verify_passphrase_digest(raw_entries: str, passphrase: str) -> tuple[str, frozenset[str], str] | None:
+    """Verify `passphrase` against `admin.pass`; return `(approver, allowed_repos, entry_digest)`."""
     if not passphrase:
         return None
     entries = parse_pass_entries(raw_entries)
     for approver, (repos, salt_hex, secret_or_dk, is_plain) in entries.items():
         if is_plain:
             if hmac.compare_digest(passphrase, secret_or_dk):
-                return approver, repos
+                return approver, repos, pass_entry_digest(approver, salt_hex, secret_or_dk, True)
             continue
         try:
             salt = bytes.fromhex(salt_hex)
@@ -298,5 +396,11 @@ def verify_passphrase(raw_entries: str, passphrase: str) -> tuple[str, frozenset
         for iters in (200_000, 100_000):
             got = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, iters)
             if hmac.compare_digest(got, expected):
-                return approver, repos
+                return approver, repos, pass_entry_digest(approver, salt_hex, secret_or_dk, False)
     return None
+
+
+def verify_passphrase(raw_entries: str, passphrase: str) -> tuple[str, frozenset[str]] | None:
+    """Verify `passphrase` against `admin.pass` contents; return `(approver, allowed_repos)`."""
+    hit = verify_passphrase_digest(raw_entries, passphrase)
+    return (hit[0], hit[1]) if hit is not None else None

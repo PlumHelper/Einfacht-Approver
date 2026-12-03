@@ -2,16 +2,27 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import html
 import http.cookies
 import http.server
 import json
 import re
 import ssl
+import threading
 import urllib.parse
 from typing import Any
 
+from . import crypto
 from .store import NON_DELEGABLE_ACTIONS, ApproverStore, ForbiddenError, can_access_repo
+
+_PUBLIC_SUBMIT_FIELDS = frozenset({
+    "id", "display_id", "repo", "action", "target_path",
+    "prev_sha256", "target_sha256", "suite_seq", "status",
+    "deny_reason", "created_at", "decided_at", "receipt", "original_id",
+})
+_MAX_CONCURRENT_REQUESTS = 128
+_LEGACY_SUBMIT_CONTENT_TRUNCATION = 32000
 
 
 def _render_login(error: str = "") -> str:
@@ -33,7 +44,6 @@ def _render_login(error: str = "") -> str:
 def _parse_repos_field(raw_val: Any) -> list[str]:
     if isinstance(raw_val, list):
         return [str(x).strip() for x in raw_val if str(x).strip()]
-    import re
     return [x.strip() for x in re.split(r"[\s,]+", str(raw_val or "")) if x.strip()]
 
 
@@ -98,6 +108,34 @@ def _render_keychains_section(store: ApproverStore, allowed_repos: frozenset[str
     )
 
 
+def _seal_tree_matches(tc: str, target_sha: str) -> bool:
+    try:
+        data = json.loads(tc)
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    files = data.get("files")
+    if not isinstance(files, dict):
+        return False
+    computed = hashlib.sha256(crypto.canonical_bytes(files)).hexdigest()
+    return str(data.get("tree_sha256") or "") == target_sha and computed == target_sha
+
+
+def _request_content_badge(r: dict[str, Any]) -> tuple[bool, str, str]:
+    tc = str(r.get("target_content") or "")
+    tsha = str(r.get("target_sha256") or "")
+    action = str(r.get("action") or "")
+    tpath = str(r.get("target_path") or "")
+    if tc and crypto.norm_content_sha256(tc) == tsha:
+        return True, "CONTENT VERIFIED (sha256 matches target_sha256)", "#1b6e2d"
+    if tpath == "zreflect/SEAL.json" and tc and _seal_tree_matches(tc, tsha):
+        return True, "SEAL TREE DIGEST PRESENT (verify target_content before signing)", "#1b6e2d"
+    if action in ("key.rotate", "suite.switch", "principles.disable") or tsha in ("DELETED", "off", "on", "NONE"):
+        return False, "SYMBOLIC / DIGEST TARGET (no raw file hash binding)", "#8a5300"
+    return False, "UNVERIFIED SUMMARY (target_content missing, truncated, or hash mismatch — inspect hashes carefully)", "#b00"
+
+
 def _render_dashboard(store: ApproverStore, allowed_repos: frozenset[str], approver: str,
                       banner: str = "") -> str:
     pending = store.list_requests(allowed_repos, status="pending", limit=200)
@@ -110,12 +148,28 @@ def _render_dashboard(store: ApproverStore, allowed_repos: frozenset[str], appro
             "" if r["action"] in NON_DELEGABLE_ACTIONS
             else f"<button name='mode' value='delegate_30m' style='padding:8px 12px'>Delegate 30m ({html.escape(r['action'])})</button>"
         )
+        verified, badge_txt, badge_color = _request_content_badge(r)
+        tc = str(r.get("target_content") or "")
+        tc_status = "" if verified else " — UNVERIFIED"
+        tc_block = (
+            f"<details style='margin:6px 0'><summary style='cursor:pointer;font-size:12px'>"
+            f"Target content ({len(tc)} chars{tc_status})</summary>"
+            f"<pre style='background:#f9f9f9;border:1px solid #ddd;padding:8px;max-height:260px;overflow:auto'>"
+            f"{html.escape(tc)}</pre></details>"
+            if tc else "<div style='font-size:12px;color:#888'>(no target_content supplied)</div>"
+        )
+        sum_label = "Diff summary:" if verified else "Agent-reported summary (UNVERIFIED):"
         cards.append(
             f"<div style='border:1px solid #999;border-radius:8px;padding:12px;margin:12px 0'>"
             f"<div><b>{html.escape(r.get('display_id', r['id']))}</b> · Action: <code>{html.escape(r['action'])}</code>{suite_line}</div>"
             f"<div>Repo: <code>{html.escape(r['repo'])}</code> · Agent: <code>{html.escape(r['agent_id'])}</code></div>"
             f"<div>File: <code>{html.escape(r['target_path'])}</code></div>"
-            f"<div style='font-size:12px;color:#555'>prev: <code>{html.escape(r['prev_sha256'][:16])}</code> → target: <code>{html.escape(r['target_sha256'][:16])}</code></div>"
+            f"<div style='font-size:12px;font-weight:bold;color:{badge_color};margin:4px 0'>{html.escape(badge_txt)}</div>"
+            f"<div style='font-size:12px;color:#555;word-break:break-all'>"
+            f"prev: <code>{html.escape(r['prev_sha256'])}</code><br>"
+            f"target: <code>{html.escape(r['target_sha256'])}</code></div>"
+            f"{tc_block}"
+            f"<div style='font-size:12px;color:#555;margin-top:4px'>{sum_label}</div>"
             f"<pre style='background:#f6f6f6;padding:8px;overflow:auto'>{html.escape(r['diff_summary'])}</pre>"
             f"<form method='post' action='/approve' style='display:flex;gap:8px;flex-wrap:wrap'>"
             f"<input type='hidden' name='req_id' value='{html.escape(r['id'])}'>"
@@ -182,8 +236,15 @@ def _render_dashboard(store: ApproverStore, allowed_repos: frozenset[str], appro
 
 class _ApproverHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 10.0
     store: ApproverStore
     is_tls: bool = False
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (TimeoutError, BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -231,21 +292,41 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
             return None
         return c["approver_sess"].value if "approver_sess" in c else None
 
+    def _client_ip(self) -> str:
+        return str(self.client_address[0]) if self.client_address else "unknown"
+
     def _current_identity(self) -> tuple[str, frozenset[str]] | None:
+        self._rate_limited = False
+        ip = self._client_ip()
         auth = self.headers.get("Authorization") or ""
         if auth.startswith("Bearer "):
+            if not self.store.auth_rate_allowed(ip):
+                self._rate_limited = True
+                return None
             ident = self.store.bearer_identity(auth[7:].strip())
             if ident:
+                self.store.record_auth_success(ip)
                 return ident
+            self.store.record_auth_failure(ip)
+            return None
         pw = (self.headers.get("X-Approver-Pass") or "").strip()
         if pw:
+            if not self.store.auth_rate_allowed(ip):
+                self._rate_limited = True
+                return None
             ident = self.store.verify_approver(pw) or self.store.bearer_identity(pw)
             if ident:
+                self.store.record_auth_success(ip)
                 return ident
+            self.store.record_auth_failure(ip)
+            return None
         return self.store.session_identity(self._session_id())
 
     def _require_auth(self, *, wildcard_only: bool = False) -> tuple[str, frozenset[str]] | None:
         ident = self._current_identity()
+        if getattr(self, "_rate_limited", False):
+            self._json(429, {"error": "too_many_requests"})
+            return None
         if not ident or (wildcard_only and "*" not in ident[1]):
             self._json(403, {"error": "forbidden"})
             return None
@@ -315,7 +396,21 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         if n > 1_048_576:
             self._json(413, {"error": "payload_too_large"})
             return None
-        return self.rfile.read(n).decode("utf-8", errors="replace") if n > 0 else ""
+        if n == 0:
+            return ""
+        try:
+            buf = self.rfile.read(n)
+        except (TimeoutError, OSError):
+            with contextlib.suppress(OSError):
+                self._json(408, {"error": "request_timeout"})
+            self.close_connection = True
+            return None
+        if len(buf) < n:
+            with contextlib.suppress(OSError):
+                self._json(400, {"error": "incomplete_body"})
+            self.close_connection = True
+            return None
+        return buf.decode("utf-8", errors="replace")
 
     def _parse_json_or_form(self, raw: str) -> dict[str, Any]:
         ctype = self.headers.get("Content-Type", "")
@@ -328,18 +423,42 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.parse_qs(raw)
         return {k: v[0] for k, v in parsed.items() if v}
 
+    @staticmethod
+    def _validate_question_item(tc: str, tsha: str) -> tuple[str, str] | None:
+        if tsha != "DELETED" and (not tc or crypto.norm_content_sha256(tc) != tsha):
+            return ("content_hash_mismatch", "question target_content sha256 does not match target_sha256")
+        norm_tc = tc.replace("\r\n", "\n").replace("\r", "\n")
+        for m in re.finditer(r"^\*\*Settling:\*\*\s*(.+)$", norm_tc, re.MULTILINE):
+            cmd = m.group(1).split(" -- ")[0].strip()
+            stripped = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", " ", cmd).replace("||", " ")
+            if "|" in stripped and not re.search(r"(?:pipefail|\btest\s+-[fde]|(?:\[\[|\[)\s+-[fde]\s)", cmd):
+                return ("bare_pipe_unprotected", "Settling cmd uses unprotected bare pipe; add pipefail or test -f guard")
+        return None
+
     def _validate_submit_item(self, body: Any) -> tuple[str, str] | None:
         if not isinstance(body, dict) or not all(str(body.get(k) or "").strip() for k in ("repo", "action", "target_path", "target_sha256")):
             return ("missing_fields", "")
-        if body.get("action") in ("question.create", "question.modify"):
-            tc = str(body.get("target_content") or "")
-            m = re.search(r"^\*\*Settling:\*\*\s*(.+)$", tc, re.MULTILINE)
-            if m:
-                cmd = m.group(1).split(" -- ")[0].strip()
-                stripped = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", " ", cmd).replace("||", " ")
-                if "|" in stripped and not re.search(r"(?:pipefail|\btest\s+-[fde]|(?:\[\[|\[)\s+-[fde]\s)", cmd):
-                    return ("bare_pipe_unprotected", "Settling cmd uses unprotected bare pipe; add pipefail or test -f guard")
+        action = str(body.get("action") or "").strip()
+        tpath = str(body.get("target_path") or "").strip()
+        tsha = str(body.get("target_sha256") or "").strip()
+        raw_tc = body.get("target_content")
+        tc = raw_tc if isinstance(raw_tc, str) else ""
+        if action in ("question.create", "question.modify"):
+            return self._validate_question_item(tc, tsha)
+        if tc and len(tc) != _LEGACY_SUBMIT_CONTENT_TRUNCATION:
+            exempt = action in ("key.rotate", "suite.switch", "principles.disable") or tsha in ("DELETED", "off", "on", "NONE")
+            seal_tree = tpath == "zreflect/SEAL.json" and _seal_tree_matches(tc, tsha)
+            if not exempt and not seal_tree and crypto.norm_content_sha256(tc) != tsha:
+                return ("content_hash_mismatch", "target_content sha256 does not match target_sha256")
         return None
+
+    def _submit_response_view(self, req: dict[str, Any]) -> dict[str, Any]:
+        # Only expose stored target_content/diff_summary/agent metadata when caller is authorized for this repo.
+        has_auth_hdr = bool(self.headers.get("Authorization") or (self.headers.get("X-Approver-Pass") or "").strip())
+        ident = self._current_identity() if (has_auth_hdr or self._session_id()) else None
+        if ident and can_access_repo(ident[1], req["repo"]):
+            return req
+        return {k: v for k, v in req.items() if k in _PUBLIC_SUBMIT_FIELDS}
 
     def _post_submit(self, raw: str) -> None:
         try:
@@ -353,58 +472,31 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
             self._json(400, {"error": code, **({"detail": detail} if detail else {})})
             return
         try:
-            req, is_new = self.store.submit_request(body)
+            req, is_new, _was_inserted = self.store.submit_request_checked(body)
         except ValueError as exc:
             self._json(400, {"error": "bad_request", "detail": str(exc)})
             return
-        self._json(201 if is_new else 200, req)
-
-    def _post_reconcile(self, raw: str) -> None:
-        try:
-            body = json.loads(raw or "{}")
-        except ValueError:
-            self._json(400, {"error": "bad_json"})
-            return
-        if not isinstance(body, dict):
-            self._json(400, {"error": "bad_request", "detail": "body must be an object"})
-            return
-        repo = str(body.get("repo") or "").strip()
-        items = body.get("items")
-        if not repo or not isinstance(items, list):
-            self._json(400, {"error": "missing_fields"})
-            return
-        norm_items: list[dict[str, Any]] = []
-        for raw_item in items:
-            if not isinstance(raw_item, dict):
-                self._json(400, {"error": "bad_request", "detail": "each item must be an object"})
-                return
-            item = dict(raw_item)
-            item.setdefault("repo", repo)
-            err = self._validate_submit_item(item)
-            if err:
-                code, detail = err
-                self._json(400, {"error": code, **({"detail": detail} if detail else {})})
-                return
-            norm_items.append(item)
-        try:
-            res = self.store.reconcile_requests(repo, norm_items)
-        except ValueError as exc:
-            self._json(400, {"error": "bad_request", "detail": str(exc)})
-            return
-        self._json(200, res)
+        self._json(201 if is_new else 200, self._submit_response_view(req))
 
     def _post_login(self, raw: str) -> None:
+        ip = self._client_ip()
+        if not self.store.auth_rate_allowed(ip):
+            self._html(429, _render_login("Too many failed login attempts. Try again later."))
+            return
         data = self._parse_json_or_form(raw)
         secret_val = str(data.get("passphrase") or "").strip()
-        pw_ident = self.store.verify_approver(secret_val)
-        if pw_ident:
-            tok = self.store.create_session(pw_ident[0], pw_ident[1])
+        pw_hit = self.store.authenticate_passphrase(secret_val)
+        if pw_hit:
+            self.store.record_auth_success(ip)
+            tok = self.store.create_session(pw_hit[0], auth_kind="passphrase", cred_hash=pw_hit[2])
         else:
-            tok_ident = self.store.bearer_identity(secret_val)
-            if not tok_ident:
+            tok_hit = self.store.authenticate_bearer(secret_val)
+            if not tok_hit:
+                self.store.record_auth_failure(ip)
                 self._html(401, _render_login("Invalid passphrase"))
                 return
-            tok = self.store.create_session(tok_ident[0], frozenset())
+            self.store.record_auth_success(ip)
+            tok = self.store.create_session(tok_hit[0], auth_kind="token", cred_hash=tok_hit[2])
         sec = "; Secure" if self.is_tls else ""
         self._redirect("/", cookie=f"approver_sess={tok}; HttpOnly; SameSite=Lax; Path=/{sec}")
 
@@ -533,7 +625,6 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         direct = {
             "/logout": lambda _r: self._post_logout(),
             "/requests": self._post_submit,
-            "/requests/reconcile": self._post_reconcile,
             "/login": self._post_login,
         }
         if path in direct:
@@ -557,11 +648,48 @@ def make_handler(store: ApproverStore, *, is_tls: bool = False) -> type[http.ser
     return _BoundHandler
 
 
-class _TLSThreadingHTTPServer(http.server.ThreadingHTTPServer):
-    """ThreadingHTTPServer that performs TLS handshakes inside worker threads."""
+class _BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """Bounded-concurrency ThreadingHTTPServer enforcing socket read timeouts."""
 
     allow_reuse_address = True
     daemon_threads = True
+
+    def __init__(self, server_address: tuple[str, int],
+                 request_handler_class: type[http.server.BaseHTTPRequestHandler]) -> None:
+        self._conn_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_REQUESTS)
+        super().__init__(server_address, request_handler_class)
+
+    def _prepare_connection(self, request: Any) -> Any | None:
+        try:
+            request.settimeout(10.0)
+            return request
+        except OSError:
+            return None
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        conn: Any = None
+        try:
+            conn = self._prepare_connection(request)
+            if conn is None:
+                self.shutdown_request(request)
+                return
+            super().process_request_thread(conn, client_address)
+        finally:
+            self._conn_sem.release()
+
+
+class _TLSThreadingHTTPServer(_BoundedThreadingHTTPServer):
+    """Bounded ThreadingHTTPServer that performs TLS handshakes inside worker threads."""
 
     def __init__(self, server_address: tuple[str, int],
                  request_handler_class: type[http.server.BaseHTTPRequestHandler],
@@ -569,22 +697,20 @@ class _TLSThreadingHTTPServer(http.server.ThreadingHTTPServer):
         self.ssl_context = ssl_context
         super().__init__(server_address, request_handler_class)
 
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
+    def _prepare_connection(self, request: Any) -> Any | None:
         try:
             request.settimeout(10.0)
             tls_sock = self.ssl_context.wrap_socket(request, server_side=True)
-            tls_sock.settimeout(None)
+            tls_sock.settimeout(10.0)
+            return tls_sock
         except (ssl.SSLError, OSError):
-            with contextlib.suppress(OSError):
-                request.close()
-            return
-        super().process_request_thread(tls_sock, client_address)
+            return None
 
 
 def create_server(host: str, port: int, store: ApproverStore,
                   ssl_context: ssl.SSLContext | None = None) -> http.server.ThreadingHTTPServer:
-    """Create a `ThreadingHTTPServer` bound to `(host, port)` (HTTPS when `ssl_context` is given)."""
+    """Create a bounded `ThreadingHTTPServer` bound to `(host, port)` (HTTPS when `ssl_context` is given)."""
     handler = make_handler(store, is_tls=ssl_context is not None)
     if ssl_context is not None:
         return _TLSThreadingHTTPServer((host, port), handler, ssl_context)
-    return http.server.ThreadingHTTPServer((host, port), handler)
+    return _BoundedThreadingHTTPServer((host, port), handler)

@@ -48,7 +48,7 @@ sudo einfacht-approver
 On Windows (`os.name == "nt"`), POSIX `chmod(0o600)` does not isolate NTFS files across users. Run the Approver as an Administrator or `NT AUTHORITY\SYSTEM` Windows service, and run coding agents under a separate standard `Users` account:
 
 - Default paths resolve automatically to `%ProgramData%\einfacht-approver\config` (`admin.pass`, `tls.crt`, `tls.key`) and `%ProgramData%\einfacht-approver\state` (`approver.db`, `signing_key.pem`, `pq_signing_key.pem`).
-- On first elevated creation (and explicitly via `--harden-win-acl`), `einfacht-approver` runs `icacls` using language-neutral SIDs (`*S-1-5-18` `SYSTEM` and `*S-1-5-32-544` `BUILTIN\Administrators`), disabling inheritance (`/inheritance:r`) and stripping `*S-1-3-4` (`OWNER RIGHTS`), `*S-1-5-32-545` (`Users`), `*S-1-5-11` (`Authenticated Users`), and `*S-1-1-0` (`Everyone`).
+- Both on elevated startup and explicitly via `--harden-win-acl`, `einfacht-approver` isolates `state\`, `config\` (including `admin.pass`), keys, and SQLite files via `icacls` using language-neutral SIDs (`*S-1-5-18` `SYSTEM` and `*S-1-5-32-544` `BUILTIN\Administrators`), disabling inheritance (`/inheritance:r`) and stripping `*S-1-3-4` (`OWNER RIGHTS`), `*S-1-5-32-545` (`Users`), `*S-1-5-11` (`Authenticated Users`), `*S-1-1-0` (`Everyone`), plus any non-admin individual account SIDs.
 - `--harden-win-acl` also publishes `signing_pub.pem` (and optional `pq_signing_pub.pem`) read-only to `Users` at `%ProgramData%\einfacht-approver\signing_pub.pem` so unprivileged agents can verify receipts offline without access to `config\` or `state\`.
 
 ```powershell
@@ -126,7 +126,7 @@ curl -s -X POST -H 'X-Approver-Pass: <passphrase or token>' -H 'Content-Type: ap
 - `Authorization: Bearer <token>` works in place of `X-Approver-Pass`.
 - `delegate_30m` approves the request and any later request with the same repo and action for 30 minutes. It is refused for `key.rotate` and `suite.switch`.
 - A denied target is refused again for 2 minutes (`approval.request_rejected_duplicate`).
-- Submitting a new version of a pending request supersedes the old one.
+- Pending requests are immutable once submitted until explicitly approved, denied, or withdrawn (`POST /api/withdraw`).
 
 Other endpoints: `POST /api/decide-batch`, `POST /api/withdraw`, `POST /api/revoke`, `GET /receipts?repo=`, `GET /revocations`, `GET /pubkey`.
 

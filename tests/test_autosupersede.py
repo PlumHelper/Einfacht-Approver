@@ -1,4 +1,4 @@
-"""Tests for auto-superseding stale pending requests, batch decide, and withdraw."""
+"""Tests for immutable pending requests, 404 reconcile removal, batch decide, and withdraw."""
 from __future__ import annotations
 
 import json
@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from approver.crypto import hash_passphrase
+from approver.crypto import hash_passphrase, norm_content_sha256
 from approver.server import create_server
 from approver.store import ApproverStore
 
@@ -49,38 +49,44 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         self.store.close()
         self._td.cleanup()
 
-    def test_auto_supersedes_pending_never_touches_denied(self) -> None:
+    def test_pending_requests_immutable_and_never_touch_denied(self) -> None:
         hdr_a = {"Authorization": f"Bearer {self.tok_a}"}
+        q_bad = "# Q1 bad\n\n**Status:** pending\n"
+        q_v2 = "# Q1 v2\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n"
+        q_v3 = "# Q1 v3\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n"
         # First draft denied -> rejected_duplicate must survive later revisions
         _, r_denied = _http(self.url + "/requests", method="POST", body={
             "repo": "org/repo-a", "action": "question.modify",
-            "target_path": "questions/01.md", "prev_sha256": "p0", "target_sha256": "bad1",
+            "target_path": "questions/01.md", "prev_sha256": "p0",
+            "target_sha256": norm_content_sha256(q_bad), "target_content": q_bad,
         })
         c_den, _ = _http(self.url + "/api/decide", method="POST", headers=hdr_a, body={
             "req_id": r_denied["id"], "mode": "deny", "deny_reason": "weakened",
         })
         self.assertEqual(c_den, 200)
 
-        # Submit v2 then v3 for the same target -> v2 auto-superseded by v3, denied stays denied
+        # Submit v2 then v3 for the same target -> both stay immutable pending, denied stays denied
         _, r2 = _http(self.url + "/requests", method="POST", body={
             "repo": "org/repo-a", "action": "question.modify",
-            "target_path": "questions/01.md", "prev_sha256": "p0", "target_sha256": "sha2",
+            "target_path": "questions/01.md", "prev_sha256": "p0",
+            "target_sha256": norm_content_sha256(q_v2), "target_content": q_v2,
         })
         _, r3 = _http(self.url + "/requests", method="POST", body={
             "repo": "org/repo-a", "action": "question.modify",
-            "target_path": "questions/01.md", "prev_sha256": "p0", "target_sha256": "sha3",
+            "target_path": "questions/01.md", "prev_sha256": "p0",
+            "target_sha256": norm_content_sha256(q_v3), "target_content": q_v3,
         })
         _, pending = _http(self.url + "/api/pending", headers=hdr_a)
-        self.assertEqual([x["id"] for x in pending["requests"]], [r3["id"]])
+        self.assertEqual({x["id"] for x in pending["requests"]}, {r2["id"], r3["id"]})
 
         _, r2_after = _http(self.url + f"/requests/{r2['id']}", headers=hdr_a)
-        self.assertEqual(r2_after["status"], "superseded")
-        self.assertIn(r3["display_id"], r2_after["deny_reason"])
+        self.assertEqual(r2_after["status"], "pending")
 
         # Resubmitting denied hash still triggers rejected_duplicate
         _, r_dup = _http(self.url + "/requests", method="POST", body={
             "repo": "org/repo-a", "action": "question.modify",
-            "target_path": "questions/01.md", "prev_sha256": "p0", "target_sha256": "bad1",
+            "target_path": "questions/01.md", "prev_sha256": "p0",
+            "target_sha256": norm_content_sha256(q_bad), "target_content": q_bad,
         })
         self.assertEqual(r_dup["status"], "rejected_duplicate")
 
@@ -154,7 +160,7 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         self.assertEqual(rec_a["receipts"][0]["target_sha256"], "p2")
         self.assertNotEqual(p1["id"], a_ok["id"])
 
-    def test_batch_rollback_and_empty_mode_and_suite_supersede(self) -> None:
+    def test_batch_rollback_and_empty_mode_and_suite_immutability(self) -> None:
         hdr_a = {"Authorization": f"Bearer {self.tok_a}"}
         _, r1 = _http(self.url + "/requests", method="POST", body={
             "repo": "org/repo-a", "action": "gate.off",
@@ -182,7 +188,7 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         self.assertEqual(c_404, 404)
         self.assertEqual(_http(self.url + f"/requests/{r1['id']}", headers=hdr_a)[1]["status"], "pending")
 
-        # key.rotate: newer request on same target supersedes earlier pending request
+        # key.rotate: pending requests are immutable until decided or withdrawn
         _, kr1 = _http(self.url + "/requests", method="POST", body={
             "repo": "org/repo-a", "action": "key.rotate", "suite_seq": 2,
             "target_path": "ANCHORS.json", "prev_sha256": "t1", "target_sha256": "t2",
@@ -195,8 +201,8 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
             "repo": "org/repo-a", "action": "key.rotate", "suite_seq": 3,
             "target_path": "ANCHORS.json", "prev_sha256": "t1", "target_sha256": "t3b",
         })
-        self.assertEqual(_http(self.url + f"/requests/{kr1['id']}", headers=hdr_a)[1]["status"], "superseded")
-        self.assertEqual(_http(self.url + f"/requests/{kr2a['id']}", headers=hdr_a)[1]["status"], "superseded")
+        self.assertEqual(_http(self.url + f"/requests/{kr1['id']}", headers=hdr_a)[1]["status"], "pending")
+        self.assertEqual(_http(self.url + f"/requests/{kr2a['id']}", headers=hdr_a)[1]["status"], "pending")
         self.assertEqual(_http(self.url + f"/requests/{kr2b['id']}", headers=hdr_a)[1]["status"], "pending")
 
         # Empty withdraw returns 400; withdrawing kr2b then resubmitting creates fresh pending
@@ -213,9 +219,12 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         hdr_a = {"Authorization": f"Bearer {self.tok_a}"}
         hdr_admin = {"X-Approver-Pass": "pw"}
         # One delegate_30m receipt whose delegation gets revoked, plus one valid receipt
+        q_seed = "# Seed\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n"
+        q_child = "# Child\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n"
         _, r_del_seed = _http(self.url + "/requests", method="POST", body={
             "repo": "org/repo-a", "action": "question.modify",
-            "target_path": "questions/01.md", "prev_sha256": "a0", "target_sha256": "a1",
+            "target_path": "questions/01.md", "prev_sha256": "a0",
+            "target_sha256": norm_content_sha256(q_seed), "target_content": q_seed,
         })
         self.assertEqual(_http(self.url + "/api/decide", method="POST", headers=hdr_a, body={
             "req_id": r_del_seed["id"], "mode": "delegate_30m",
@@ -223,7 +232,8 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         del_id = _http(self.url + f"/requests/{r_del_seed['id']}", headers=hdr_a)[1]["receipt"]["delegation_id"]
         _, r_del_child = _http(self.url + "/requests", method="POST", body={
             "repo": "org/repo-a", "action": "question.modify",
-            "target_path": "questions/02.md", "prev_sha256": "b0", "target_sha256": "b1",
+            "target_path": "questions/02.md", "prev_sha256": "b0",
+            "target_sha256": norm_content_sha256(q_child), "target_content": q_child,
         })
         self.assertEqual(r_del_child["status"], "approved_delegated")
 
@@ -258,10 +268,12 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         self.assertEqual(targets, ["s_keep"])
 
     def test_get_request_item_requires_auth_and_repo_scope(self) -> None:
+        sec_content = '{"secret": true}'
         _, req_a = _http(self.url + "/requests", method="POST", body={
             "repo": "org/repo-a", "action": "seal.core",
-            "target_path": "secrets.json", "prev_sha256": "p0", "target_sha256": "p1",
-            "target_content": '{"secret": true}',
+            "target_path": "secrets.json", "prev_sha256": "p0",
+            "target_sha256": norm_content_sha256(sec_content),
+            "target_content": sec_content,
         })
         self.assertEqual(_http(self.url + f"/requests/{req_a['id']}")[0], 403)
         self.assertEqual(_http(self.url + "/requests/org%2Frepo-a%231")[0], 403)
@@ -302,75 +314,10 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
                 self.assertEqual(cli_main(["--hash-pass"]), 0)
             self.assertEqual(verify_passphrase(buf.getvalue(), "my-pw"), ("admin", frozenset({"*"})))
 
-    def test_reconcile_requests_sweeps_orphans_preserves_ids_and_other_statuses(self) -> None:
-        hdr_a = {"Authorization": f"Bearer {self.tok_a}"}
-        hdr_b = {"Authorization": f"Bearer {self.tok_b}"}
-
-        # Denied, approved, and cross-repo pending requests must all survive reconcile untouched
-        _, r_denied = _http(self.url + "/requests", method="POST", body={
-            "repo": "org/repo-a", "action": "gate.off", "target_path": "knobs.json",
-            "prev_sha256": "k0", "target_sha256": "badk",
-        })
-        self.assertEqual(_http(self.url + "/api/decide", method="POST", headers=hdr_a,
-                               body={"req_id": r_denied["id"], "mode": "deny", "deny_reason": "nope"})[0], 200)
-
-        _, r_ok = _http(self.url + "/requests", method="POST", body={
-            "repo": "org/repo-a", "action": "seal.core", "target_path": "reflect-local/hook.py",
-            "prev_sha256": "h0", "target_sha256": "h1",
-        })
-        self.assertEqual(_http(self.url + "/api/decide", method="POST", headers=hdr_a,
-                               body={"req_id": r_ok["id"], "mode": "single"})[0], 200)
-
-        _, r_other = _http(self.url + "/requests", method="POST", body={
-            "repo": "org/repo-b", "action": "gate.off", "target_path": "knobs.json",
-            "prev_sha256": "o0", "target_sha256": "o1",
-        })
-
-        # Initial pending queue for org/repo-a: A (q1), B (q2), plus same-target action seal.core on SEAL.json
-        item_a = {"action": "question.modify", "target_path": "questions/01.md", "prev_sha256": "q1a", "target_sha256": "q1b"}
-        item_b = {"action": "question.modify", "target_path": "questions/02.md", "prev_sha256": "q2a", "target_sha256": "q2b"}
-        item_seal = {"action": "seal.core", "target_path": "zreflect/SEAL.json", "prev_sha256": "s1", "target_sha256": "s2"}
-        c1, rec1 = _http(self.url + "/requests/reconcile", method="POST",
-                         body={"repo": "org/repo-a", "items": [item_a, item_b, item_seal]})
-        self.assertEqual(c1, 200)
-        self.assertEqual(rec1["created_count"], 3)
-        a_id, a_disp = rec1["results"][0]["id"], rec1["results"][0]["display_id"]
-        b_id, seal_id = rec1["results"][1]["id"], rec1["results"][2]["id"]
-
-        # Reconcile invalid batch upfront -> 400 with ZERO mutations to queue
-        bad_q = {"action": "question.create", "target_path": "questions/03.md", "prev_sha256": "NONE",
-                 "target_sha256": "q3", "target_content": "**Settling:** python3 x | grep y\n"}
-        c_bad, err_bad = _http(self.url + "/requests/reconcile", method="POST",
-                               body={"repo": "org/repo-a", "items": [{"action": "gate.off", "target_path": "x.py",
-                                                                        "prev_sha256": "on", "target_sha256": "off"}, bad_q]})
-        self.assertEqual(c_bad, 400)
-        self.assertEqual(err_bad["error"], "bare_pipe_unprotected")
-        _, pend_unchanged = _http(self.url + "/api/pending", headers=hdr_a)
-        self.assertEqual({x["id"] for x in pend_unchanged["requests"]}, {a_id, b_id, seal_id})
-
-        # Revert B locally, switch zreflect/SEAL.json action seal.core -> suite.switch, add C, and re-submit denied knobs
-        item_sw = {"action": "suite.switch", "target_path": "zreflect/SEAL.json", "prev_sha256": "s1", "target_sha256": "sw2"}
-        item_c = {"action": "question.create", "target_path": "questions/03.md", "prev_sha256": "NONE", "target_sha256": "q3b"}
-        item_den = {"action": "gate.off", "target_path": "knobs.json", "prev_sha256": "k0", "target_sha256": "badk"}
-        c2, rec2 = _http(self.url + "/requests/reconcile", method="POST",
-                         body={"repo": "org/repo-a", "items": [item_a, item_sw, item_c, item_den]})
-        self.assertEqual(c2, 200)
-        self.assertEqual(rec2["results"][0]["id"], a_id)
-        self.assertEqual(rec2["results"][0]["display_id"], a_disp)
-        self.assertEqual(rec2["results"][3]["status"], "rejected_duplicate")
-        self.assertEqual(rec2["superseded_count"], 2)
-
-        self.assertEqual(_http(self.url + f"/requests/{b_id}", headers=hdr_a)[1]["status"], "superseded")
-        self.assertEqual(_http(self.url + f"/requests/{seal_id}", headers=hdr_a)[1]["status"], "superseded")
-        self.assertEqual(_http(self.url + f"/requests/{r_denied['id']}", headers=hdr_a)[1]["status"], "denied")
-
-        # Empty reconcile wipes remaining pending for repo-a, preserving approved receipts and repo-b pending
-        c3, rec3 = _http(self.url + "/requests/reconcile", method="POST", body={"repo": "org/repo-a", "items": []})
-        self.assertEqual(c3, 200)
-        self.assertEqual(rec3["superseded_count"], 3)
-        self.assertEqual(_http(self.url + "/api/pending", headers=hdr_a)[1]["requests"], [])
-        self.assertEqual([x["id"] for x in _http(self.url + "/api/pending", headers=hdr_b)[1]["requests"]], [r_other["id"]])
-        self.assertEqual(len(_http(self.url + "/receipts?repo=org/repo-a")[1]["receipts"]), 1)
+    def test_reconcile_endpoint_removed_returns_404(self) -> None:
+        code, body = _http(self.url + "/requests/reconcile", method="POST", body={"repo": "org/repo-a", "items": []})
+        self.assertEqual(code, 404)
+        self.assertEqual(body["error"], "not_found")
 
 
 if __name__ == "__main__":

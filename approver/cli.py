@@ -69,6 +69,7 @@ def _serve(args: argparse.Namespace, store: ApproverStore) -> None:
             cert_p, key_p = Path(args.tls_cert), Path(args.tls_key)
             if not cert_p.is_file() or not key_p.is_file():
                 raise SystemExit(f"missing TLS cert/key: {cert_p} / {key_p}")
+            crypto.restrict_private_path(key_p, is_dir=False)
             ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ssl_ctx.load_cert_chain(certfile=str(cert_p), keyfile=str(key_p))

@@ -376,7 +376,7 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
             h_srv.server_close()
             h_store.close()
 
-    def test_submit_cli_reconcile_e2e_preserves_ids_and_sweeps_reverted(self) -> None:
+    def test_submit_cli_fallback_404_keeps_immutable_pending_rows(self) -> None:
         import subprocess
 
         import trust  # type: ignore[import-not-found]
@@ -411,22 +411,23 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
         q1_rec = next(p for p in pend1 if p["repo"] == anc_repo and p["target_path"] == "questions/01-a.md")
         q2_rec = next(p for p in pend1 if p["repo"] == anc_repo and p["target_path"] == "questions/02-b.md")
 
-        # Revert q2 locally -> re-run --submit -> q1 keeps exact id & display_id; q2 becomes superseded
+        # Revert q2 locally -> re-run --submit -> falls back on 404 to POST /requests; pending requests remain immutable
         subprocess.run(["git", "-C", str(repo_dir), "checkout", "--", "questions/02-b.md"], check=True, env=genv)
         r2 = subprocess.run([sys.executable, "zreflect/trust.py", "--submit"], cwd=repo_dir, env=genv,
                             capture_output=True, text=True, check=False)
         self.assertEqual(r2.returncode, 1, r2.stderr + r2.stdout)
         pend2 = [p for p in self.store.list_requests(frozenset({"*"}), status="pending") if p["repo"] == anc_repo]
-        self.assertEqual([(p["id"], p["display_id"]) for p in pend2], [(q1_rec["id"], q1_rec["display_id"])])
-        self.assertEqual(self.store.get_request(q2_rec["id"])["status"], "superseded")  # type: ignore[index]
+        self.assertEqual({(p["id"], p["display_id"]) for p in pend2},
+                         {(q1_rec["id"], q1_rec["display_id"]), (q2_rec["id"], q2_rec["display_id"])})
+        self.assertEqual(self.store.get_request(q2_rec["id"])["status"], "pending")  # type: ignore[index]
 
-        # Revert q1 too -> --submit returns 0 and sweeps q1 pending zombie cleanly
+        # Revert q1 too -> --submit returns 0 cleanly without mutating or superseding pending rows
         subprocess.run(["git", "-C", str(repo_dir), "checkout", "--", "questions/01-a.md"], check=True, env=genv)
         r3 = subprocess.run([sys.executable, "zreflect/trust.py", "--submit"], cwd=repo_dir, env=genv,
                             capture_output=True, text=True, check=False)
         self.assertEqual(r3.returncode, 0, r3.stderr + r3.stdout)
         pend3 = [p for p in self.store.list_requests(frozenset({"*"}), status="pending") if p["repo"] == anc_repo]
-        self.assertEqual(pend3, [])
+        self.assertEqual(len(pend3), 2)
 
 
 if __name__ == "__main__":

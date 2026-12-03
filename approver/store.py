@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import json
+import secrets
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -15,6 +19,10 @@ from typing import Any
 from . import crypto
 
 NON_DELEGABLE_ACTIONS = frozenset({"key.rotate", "suite.switch"})
+_AUTH_WINDOW_SEC = 60
+_AUTH_MAX_FAILURES = 5
+_AUTH_LOCKOUT_SEC = 60
+_AUTH_TRACKED_IPS_MAX = 4096
 
 _SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -71,6 +79,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
     approver TEXT NOT NULL,
     repos_json TEXT NOT NULL,
+    auth_kind TEXT NOT NULL DEFAULT 'passphrase',
+    cred_hash TEXT NOT NULL DEFAULT '',
     expires_at INTEGER NOT NULL
 );
 
@@ -122,8 +132,65 @@ class ApproverStore:
         self._conns: list[sqlite3.Connection] = []
         self._write_lock = threading.RLock()
         self._auth_cache_sig: tuple[int, int] | None = None
-        self._auth_cache: dict[str, tuple[str, frozenset[str]] | None] = {}
+        self._auth_cache: dict[str, tuple[str, frozenset[str], str] | None] = {}
+        self._entries_cache: dict[str, tuple[frozenset[str], str, str, bool]] = {}
+        self._auth_rate_lock = threading.Lock()
+        self._auth_failures: dict[str, list[float]] = {}
+        self._auth_locked_until: dict[str, float] = {}
+        self._harden_pass_paths()
         self._init_db()
+
+    def _harden_pass_paths(self) -> None:
+        if crypto.is_windows_os():
+            parent = self.pass_file.parent
+            try:
+                tmp_root = Path(tempfile.gettempdir()).resolve()
+                parent_res = parent.resolve()
+                is_shared_root = len(parent_res.parts) <= 2 or parent_res == tmp_root
+            except OSError:
+                is_shared_root = True
+            if parent.is_dir() and not is_shared_root:
+                crypto.restrict_private_path(parent, is_dir=True)
+        if self.pass_file.is_file():
+            crypto.restrict_private_path(self.pass_file, is_dir=False)
+
+    def auth_rate_allowed(self, client_ip: str, *, now: float | None = None) -> bool:
+        """True iff `client_ip` is not currently locked out after repeated auth failures."""
+        t = time.monotonic() if now is None else now
+        with self._auth_rate_lock:
+            until = self._auth_locked_until.get(client_ip, 0.0)
+            if until > t:
+                return False
+            self._auth_locked_until.pop(client_ip, None)
+            return True
+
+    def record_auth_failure(self, client_ip: str, *, now: float | None = None) -> bool:
+        """Record one failed auth attempt for `client_ip`. Returns `True` if lockout triggered."""
+        t = time.monotonic() if now is None else now
+        cutoff = t - _AUTH_WINDOW_SEC
+        with self._auth_rate_lock:
+            if len(self._auth_failures) >= _AUTH_TRACKED_IPS_MAX and client_ip not in self._auth_failures:
+                stale_ips = [ip for ip, ts in self._auth_failures.items() if not ts or ts[-1] <= cutoff]
+                for ip in stale_ips:
+                    self._auth_failures.pop(ip, None)
+                    self._auth_locked_until.pop(ip, None)
+                if len(self._auth_failures) >= _AUTH_TRACKED_IPS_MAX:
+                    oldest_ip = next(iter(self._auth_failures))
+                    self._auth_failures.pop(oldest_ip, None)
+                    self._auth_locked_until.pop(oldest_ip, None)
+            recent = [x for x in self._auth_failures.get(client_ip, ()) if x > cutoff]
+            recent.append(t)
+            self._auth_failures[client_ip] = recent
+            if len(recent) >= _AUTH_MAX_FAILURES:
+                self._auth_locked_until[client_ip] = t + _AUTH_LOCKOUT_SEC
+                return True
+            return False
+
+    def record_auth_success(self, client_ip: str) -> None:
+        """Clear failed-auth counters for `client_ip` after a successful credential check."""
+        with self._auth_rate_lock:
+            self._auth_failures.pop(client_ip, None)
+            self._auth_locked_until.pop(client_ip, None)
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -167,8 +234,13 @@ class ApproverStore:
             c.executescript(_SCHEMA_SQL)
             with contextlib.suppress(sqlite3.OperationalError):
                 c.execute("ALTER TABLE thread_tokens ADD COLUMN token_plain TEXT NOT NULL DEFAULT ''")
-            if self.db_path.is_file():
-                crypto.restrict_private_path(self.db_path, is_dir=False)
+            with contextlib.suppress(sqlite3.OperationalError):
+                c.execute("ALTER TABLE sessions ADD COLUMN auth_kind TEXT NOT NULL DEFAULT 'passphrase'")
+            with contextlib.suppress(sqlite3.OperationalError):
+                c.execute("ALTER TABLE sessions ADD COLUMN cred_hash TEXT NOT NULL DEFAULT ''")
+            for db_part in (self.db_path, Path(f"{self.db_path}-wal"), Path(f"{self.db_path}-shm")):
+                if db_part.is_file():
+                    crypto.restrict_private_path(db_part, is_dir=False)
 
     def close_thread_conn(self) -> None:
         """Close thread-local SQLite connection if open."""
@@ -230,15 +302,14 @@ class ApproverStore:
 
     def issue_thread_token(self, thread_id: str,
                            *, allowed_repos: frozenset[str] | None = None) -> str:
-        """Issue a bearer token bound directly to `thread_id` (zero keypair/challenge)."""
+        """Issue a bearer token bound directly to `thread_id` (invalidates prior tokens and token sessions)."""
         if allowed_repos is not None and "*" not in allowed_repos:
             raise ForbiddenError("only wildcard owner can issue thread tokens")
-        import hashlib
-        import secrets
         tok = "ef-tok-" + secrets.token_urlsafe(24)
         tok_hash = hashlib.sha256(tok.encode("utf-8")).hexdigest()
         with self._tx() as c:
             c.execute("DELETE FROM thread_tokens WHERE thread_id=?", (thread_id,))
+            c.execute("DELETE FROM sessions WHERE approver=? AND auth_kind='token'", (thread_id,))
             c.execute(
                 "INSERT INTO thread_tokens(token_hash, thread_id, token_plain, created_at) VALUES(?,?,?,?)",
                 (tok_hash, thread_id, tok, int(time.time())),
@@ -254,9 +325,8 @@ class ApproverStore:
         ).fetchall()
         return {str(r["thread_id"]): str(r["token_plain"] or "") for r in rows}
 
-    def bearer_identity(self, token: str | None) -> tuple[str, frozenset[str]] | None:
-        """Resolve a `thread_tokens` bearer token to `(thread_id, keychain_repos)`."""
-        import hashlib
+    def authenticate_bearer(self, token: str | None) -> tuple[str, frozenset[str], str] | None:
+        """Resolve a `thread_tokens` bearer token to `(thread_id, keychain_repos, tok_hash)`."""
         clean = (token or "").strip()
         if not clean:
             return None
@@ -267,8 +337,15 @@ class ApproverStore:
         ).fetchone()
         if row is not None:
             tid = str(row["thread_id"])
-            return tid, self._effective_repos(tid, frozenset())
-        return self.session_identity(clean)
+            return tid, self._effective_repos(tid, frozenset()), tok_hash
+        return None
+
+    def bearer_identity(self, token: str | None) -> tuple[str, frozenset[str]] | None:
+        """Resolve a `thread_tokens` bearer token (or active session token) to `(approver, repos)`."""
+        hit = self.authenticate_bearer(token)
+        if hit is not None:
+            return hit[0], hit[1]
+        return self.session_identity((token or "").strip() or None)
 
     def _effective_repos(self, approver: str, static_repos: frozenset[str]) -> frozenset[str]:
         if "*" in static_repos:
@@ -280,57 +357,127 @@ class ApproverStore:
         kc = {str(r["repo"]) for r in rows}
         return static_repos | frozenset(kc)
 
-    def verify_approver(self, passphrase: str) -> tuple[str, frozenset[str]] | None:
-        import hashlib
+    def _clear_pass_cache(self) -> None:
+        with self._write_lock:
+            self._auth_cache_sig = None
+            self._auth_cache.clear()
+            self._entries_cache.clear()
+
+    def _current_pass_entries(self) -> dict[str, tuple[frozenset[str], str, str, bool]]:
         if not self.pass_file.is_file():
+            self._clear_pass_cache()
+            return {}
+        try:
+            st = self.pass_file.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+            with self._write_lock:
+                if self._auth_cache_sig == sig and self._entries_cache:
+                    return dict(self._entries_cache)
+            self._harden_pass_paths()
+            raw = self.pass_file.read_text("utf-8")
+            st_after = self.pass_file.stat()
+            sig_after = (st_after.st_mtime_ns, st_after.st_size)
+        except OSError:
+            return {}
+        entries = crypto.parse_pass_entries(raw)
+        if sig_after == sig:
+            with self._write_lock:
+                self._auth_cache.clear()
+                self._auth_cache_sig = sig
+                self._entries_cache = dict(entries)
+        return dict(entries)
+
+    def _refresh_cache_for_sig(self, sig: tuple[int, int]) -> bool:
+        with self._write_lock:
+            if self._auth_cache_sig != sig:
+                self._auth_cache.clear()
+                self._entries_cache.clear()
+                self._auth_cache_sig = sig
+                return True
+        return False
+
+    def authenticate_passphrase(self, passphrase: str) -> tuple[str, frozenset[str], str] | None:
+        """Verify `passphrase` against `admin.pass`; return `(approver, effective_repos, cred_hash)`."""
+        if not self.pass_file.is_file():
+            self._clear_pass_cache()
             return None
         try:
             st = self.pass_file.stat()
             sig = (st.st_mtime_ns, st.st_size)
             pw_key = hashlib.sha256(passphrase.encode("utf-8")).hexdigest()
+            need_harden = self._refresh_cache_for_sig(sig)
             with self._write_lock:
-                if self._auth_cache_sig != sig:
-                    self._auth_cache.clear()
-                    self._auth_cache_sig = sig
                 if pw_key in self._auth_cache:
                     cached = self._auth_cache[pw_key]
-                    if cached is None:
-                        return None
-                    return cached[0], self._effective_repos(cached[0], cached[1])
+                    return (cached[0], self._effective_repos(cached[0], cached[1]), cached[2]) if cached else None
+            if need_harden:
+                self._harden_pass_paths()
             raw = self.pass_file.read_text("utf-8")
+            st_after = self.pass_file.stat()
+            sig_after = (st_after.st_mtime_ns, st_after.st_size)
         except OSError:
             return None
-        ident = crypto.verify_passphrase(raw, passphrase)
-        with self._write_lock:
-            if self._auth_cache_sig == sig:
-                self._auth_cache[pw_key] = ident
+        ident = crypto.verify_passphrase_digest(raw, passphrase)
+        entries = crypto.parse_pass_entries(raw)
+        if sig_after == sig:
+            with self._write_lock:
+                if self._auth_cache_sig == sig:
+                    self._auth_cache[pw_key] = ident
+                    self._entries_cache = dict(entries)
         if ident is None:
             return None
-        return ident[0], self._effective_repos(ident[0], ident[1])
+        return ident[0], self._effective_repos(ident[0], ident[1]), ident[2]
 
-    def create_session(self, approver: str, repos: frozenset[str], ttl_sec: int = 86400) -> str:
-        import secrets
+    def verify_approver(self, passphrase: str) -> tuple[str, frozenset[str]] | None:
+        hit = self.authenticate_passphrase(passphrase)
+        return (hit[0], hit[1]) if hit is not None else None
+
+    def create_session(self, approver: str, repos: frozenset[str] = frozenset(), ttl_sec: int = 86400,
+                       *, auth_kind: str = "passphrase", cred_hash: str = "") -> str:
         tok = secrets.token_urlsafe(32)
         exp = int(time.time()) + ttl_sec
         with self._tx() as c:
             c.execute("DELETE FROM sessions WHERE expires_at <= ?", (int(time.time()),))
             c.execute(
-                "INSERT INTO sessions(token, approver, repos_json, expires_at) VALUES(?,?,?,?)",
-                (tok, approver, json.dumps(sorted(repos)), exp),
+                "INSERT INTO sessions(token, approver, repos_json, auth_kind, cred_hash, expires_at) VALUES(?,?,?,?,?,?)",
+                (tok, approver, "[]", auth_kind, cred_hash, exp),
             )
         return tok
 
+    def _live_token_session(self, ap: str, cred_hash: str) -> tuple[str, frozenset[str]] | None:
+        tok_row = self._conn().execute(
+            "SELECT 1 FROM thread_tokens WHERE thread_id=? AND token_hash=?",
+            (ap, cred_hash),
+        ).fetchone()
+        return (ap, self._effective_repos(ap, frozenset())) if tok_row is not None else None
+
+    def _live_passphrase_session(self, ap: str, cred_hash: str) -> tuple[str, frozenset[str]] | None:
+        entry = self._current_pass_entries().get(ap)
+        if entry is None:
+            return None
+        live_digest = crypto.pass_entry_digest(ap, entry[1], entry[2], entry[3])
+        if not hmac.compare_digest(live_digest, cred_hash):
+            return None
+        return ap, self._effective_repos(ap, entry[0])
+
     def session_identity(self, token: str | None) -> tuple[str, frozenset[str]] | None:
+        """Resolve a browser session token against LIVE pass/token/keychain state (never static snapshots)."""
         if not token:
             return None
         row = self._conn().execute(
-            "SELECT approver, repos_json, expires_at FROM sessions WHERE token = ?",
+            "SELECT approver, auth_kind, cred_hash, expires_at FROM sessions WHERE token = ?",
             (token,),
         ).fetchone()
         if row is None or int(row["expires_at"]) <= int(time.time()):
             return None
-        ap = str(row["approver"])
-        return ap, self._effective_repos(ap, frozenset(json.loads(row["repos_json"])))
+        ap, auth_kind, cred_hash = str(row["approver"]), str(row["auth_kind"] or ""), str(row["cred_hash"] or "")
+        if not cred_hash:
+            return None
+        if auth_kind == "token":
+            return self._live_token_session(ap, cred_hash)
+        if auth_kind == "passphrase":
+            return self._live_passphrase_session(ap, cred_hash)
+        return None
 
     def delete_session(self, token: str) -> None:
         with self._write_lock:
@@ -405,7 +552,7 @@ class ApproverStore:
             "target": target_sha,
             "agent_id": str(body.get("agent_id") or "agent"),
             "diff_summary": str(body.get("diff_summary") or "")[:16000],
-            "target_content": str(body.get("target_content") or "")[:32000],
+            "target_content": str(body.get("target_content") or "")[:262144],
             "suite_seq": ApproverStore._parse_suite_seq(body.get("suite_seq")),
         }
 
@@ -453,60 +600,16 @@ class ApproverStore:
         return self._row_to_dict(row), (status == "pending"), True
 
     def submit_request(self, body: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-        """Insert or deduplicate a request. Returns `(request_dict, is_new_pending)`."""
+        """Insert or deduplicate an immutable pending request. Returns `(request_dict, is_new_pending)`."""
+        req, is_new, _was_inserted = self.submit_request_checked(body)
+        return req, is_new
+
+    def submit_request_checked(self, body: dict[str, Any]) -> tuple[dict[str, Any], bool, bool]:
+        """Insert or deduplicate an immutable request. Returns `(request_dict, is_new_pending, was_inserted)`."""
         fields = self._normalize_request_fields(body)
         now = int(time.time())
         with self._tx() as c:
-            req, is_new, inserted = self._submit_one_in_tx(c, fields, now)
-            if inserted:
-                self._supersede_pending_in_tx(
-                    c, repo=fields["repo"], action=fields["action"], target_path=fields["target_path"],
-                    req_id=req["id"], display_id=req["display_id"], now=now,
-                )
-            return req, is_new
-
-    def _refresh_superseded_results(self, c: sqlite3.Connection, results: list[dict[str, Any]],
-                                    keep_set: set[str]) -> None:
-        for idx, item_res in enumerate(results):
-            if item_res["status"] == "pending" and item_res["id"] not in keep_set:
-                refreshed = c.execute("SELECT * FROM requests WHERE id=?", (item_res["id"],)).fetchone()
-                if refreshed is not None:
-                    results[idx] = self._row_to_dict(refreshed)
-
-    def reconcile_requests(self, repo: str, items: list[dict[str, Any]]) -> dict[str, Any]:
-        """Atomically reconcile a repo's pending queue to `items`, preserving matching pending/approved/denied rows."""
-        rname = str(repo or "").strip()
-        if not rname:
-            raise ValueError("missing repo")
-        if not isinstance(items, list):
-            raise ValueError("items must be a list")
-        normalized = [self._normalize_request_fields(item, expected_repo=rname) for item in items]
-        now = int(time.time())
-        with self._tx() as c:
-            keep_pending: dict[tuple[str, str], str] = {}
-            results: list[dict[str, Any]] = []
-            created_count = 0
-            for fields in normalized:
-                req, is_new, _inserted = self._submit_one_in_tx(c, fields, now)
-                tkey = (fields["action"], fields["target_path"])
-                if req["status"] == "pending":
-                    keep_pending[tkey] = str(req["id"])
-                else:
-                    keep_pending.pop(tkey, None)
-                if is_new:
-                    created_count += 1
-                results.append(req)
-            keep_set = set(keep_pending.values())
-            superseded_count = self._supersede_orphans_in_tx(
-                c, repo=rname, keep_pending_ids=keep_set, now=now,
-            )
-            self._refresh_superseded_results(c, results, keep_set)
-            return {
-                "repo": rname,
-                "results": results,
-                "superseded_count": superseded_count,
-                "created_count": created_count,
-            }
+            return self._submit_one_in_tx(c, fields, now)
 
     @staticmethod
     def _receipt_body(rec: dict[str, Any]) -> dict[str, Any]:
@@ -546,39 +649,6 @@ class ApproverStore:
             if self._is_receipt_live(ex_rec, rev, now):
                 return ex, False
         return None
-
-    def _supersede_pending_in_tx(self, c: sqlite3.Connection, *, repo: str, action: str,
-                                 target_path: str, req_id: str,
-                                 display_id: str, now: int) -> None:
-        sup_reason = f"superseded by {display_id}"
-        c.execute(
-            """UPDATE requests
-               SET status='superseded', deny_reason=?, decided_by='system:supersede', decided_at=?
-               WHERE repo=? AND action=? AND target_path=? AND status='pending' AND id != ?""",
-            (sup_reason, now, repo, action, target_path, req_id),
-        )
-
-    @staticmethod
-    def _supersede_orphans_in_tx(c: sqlite3.Connection, *, repo: str,
-                                  keep_pending_ids: set[str], now: int) -> int:
-        if keep_pending_ids:
-            placeholders = ",".join("?" for _ in keep_pending_ids)
-            cur = c.execute(
-                f"""UPDATE requests
-                    SET status='superseded', deny_reason='withdrawn by reconcile',
-                        decided_by='system:reconcile', decided_at=?
-                    WHERE repo=? AND status='pending' AND id NOT IN ({placeholders})""",  # noqa: S608 - fixed fragment, bound values
-                [now, repo, *sorted(keep_pending_ids)],
-            )
-        else:
-            cur = c.execute(
-                """UPDATE requests
-                   SET status='superseded', deny_reason='withdrawn by reconcile',
-                       decided_by='system:reconcile', decided_at=?
-                   WHERE repo=? AND status='pending'""",
-                (now, repo),
-            )
-        return cur.rowcount
 
     def get_request(self, key: str) -> dict[str, Any] | None:
         c = self._conn()
