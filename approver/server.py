@@ -14,7 +14,7 @@ import urllib.parse
 from typing import Any
 
 from . import crypto
-from .store import NON_DELEGABLE_ACTIONS, ApproverStore, ForbiddenError, can_access_repo
+from .store import NON_DELEGABLE_ACTIONS, ApproverStore, ForbiddenError, QuotaExceededError, can_access_repo
 
 _PUBLIC_SUBMIT_FIELDS = frozenset({
     "id", "display_id", "repo", "action", "target_path",
@@ -305,7 +305,6 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
                 return None
             ident = self.store.bearer_identity(auth[7:].strip())
             if ident:
-                self.store.record_auth_success(ip)
                 return ident
             self.store.record_auth_failure(ip)
             return None
@@ -316,7 +315,6 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
                 return None
             ident = self.store.verify_approver(pw) or self.store.bearer_identity(pw)
             if ident:
-                self.store.record_auth_success(ip)
                 return ident
             self.store.record_auth_failure(ip)
             return None
@@ -431,8 +429,12 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         for m in re.finditer(r"^\*\*Settling:\*\*\s*(.+)$", norm_tc, re.MULTILINE):
             cmd = m.group(1).split(" -- ")[0].strip()
             stripped = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", " ", cmd).replace("||", " ")
-            if "|" in stripped and not re.search(r"(?:pipefail|\btest\s+-[fde]|(?:\[\[|\[)\s+-[fde]\s)", cmd):
-                return ("bare_pipe_unprotected", "Settling cmd uses unprotected bare pipe; add pipefail or test -f guard")
+            if "|" in stripped:
+                prefix = stripped[:stripped.index("|")]
+                has_pipefail = bool(re.search(r"(?:^|[;&])\s*set\s+(?:-\w+\s+)*-o\s+pipefail\b", prefix))
+                resets = bool(re.search(r"(?:^|[;&\s])set\s+\+o\s+pipefail\b", stripped))
+                if not has_pipefail or resets:
+                    return ("bare_pipe_unprotected", "Settling cmd uses unprotected pipeline; enable `set -o pipefail` before `|`")
         return None
 
     def _validate_submit_item(self, body: Any) -> tuple[str, str] | None:
@@ -461,6 +463,9 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         return {k: v for k, v in req.items() if k in _PUBLIC_SUBMIT_FIELDS}
 
     def _post_submit(self, raw: str) -> None:
+        if not self.store.submit_rate_allowed(self._client_ip()):
+            self._json(429, {"error": "too_many_requests"})
+            return
         try:
             body = json.loads(raw or "{}")
         except ValueError:
@@ -473,6 +478,9 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             req, is_new, _was_inserted = self.store.submit_request_checked(body)
+        except QuotaExceededError as exc:
+            self._json(429, {"error": "quota_exceeded", "detail": str(exc)})
+            return
         except ValueError as exc:
             self._json(400, {"error": "bad_request", "detail": str(exc)})
             return
@@ -487,7 +495,6 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         secret_val = str(data.get("passphrase") or "").strip()
         pw_hit = self.store.authenticate_passphrase(secret_val)
         if pw_hit:
-            self.store.record_auth_success(ip)
             tok = self.store.create_session(pw_hit[0], auth_kind="passphrase", cred_hash=pw_hit[2])
         else:
             tok_hit = self.store.authenticate_bearer(secret_val)
@@ -495,7 +502,6 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
                 self.store.record_auth_failure(ip)
                 self._html(401, _render_login("Invalid passphrase"))
                 return
-            self.store.record_auth_success(ip)
             tok = self.store.create_session(tok_hit[0], auth_kind="token", cred_hash=tok_hit[2])
         sec = "; Secure" if self.is_tls else ""
         self._redirect("/", cookie=f"approver_sess={tok}; HttpOnly; SameSite=Lax; Path=/{sec}")

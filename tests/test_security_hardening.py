@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from approver import crypto
 from approver.server import _BoundedThreadingHTTPServer, _TLSThreadingHTTPServer, create_server
-from approver.store import ApproverStore
+from approver.store import MAX_PENDING_PER_REPO, ApproverStore
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -154,24 +154,40 @@ class SecurityHardeningTests(unittest.TestCase):
         with patch.object(crypto.subprocess, "run", side_effect=fake_save_run), self.assertRaises(PermissionError):
             crypto.restrict_windows_acl(Path("C:/secure/admin.pass"), is_dir=False)
 
+    def test_03b_windows_acl_sets_admin_owner_and_strips_extra_sid(self) -> None:
+        def fake_non_admin_owner_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+            if "/save" in cmd:
+                acl_out = Path(cmd[cmd.index("/save") + 1])
+                acl_out.write_text("O:S-1-5-21-111-222-1001D:P(A;;FA;;;SY)(A;;FA;;;BA)\r\n", encoding="utf-16-le")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch.object(crypto.subprocess, "run", side_effect=fake_non_admin_owner_run), self.assertRaises(PermissionError):
+            crypto.restrict_windows_acl(Path("C:/secure/admin.pass"), is_dir=False)
+
         removed: list[list[str]] = []
+        setowners: list[list[str]] = []
 
         def fake_clean_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+            if "/setowner" in cmd:
+                setowners.append(cmd)
             if "/remove" in cmd:
                 removed.append(cmd)
                 self._stripped = True  # type: ignore[attr-defined]
             if "/save" in cmd:
                 acl_out = Path(cmd[cmd.index("/save") + 1])
-                if not getattr(self, "_stripped", False):
-                    sddl = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RX;;;S-1-5-21-111-222-1001)(A;;R;;;WD)\r\n"
-                else:
-                    sddl = "D:P(A;;FA;;;SY)(A;;FA;;;BA)\r\n"
+                sddl = (
+                    "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)\r\n"
+                    if getattr(self, "_stripped", False)
+                    else "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RX;;;S-1-5-21-111-222-1001)(A;;R;;;WD)\r\n"
+                )
                 acl_out.write_text(sddl, encoding="utf-16-le")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         self._stripped = False  # type: ignore[attr-defined]
         with patch.object(crypto.subprocess, "run", side_effect=fake_clean_run):
             crypto.restrict_windows_acl(Path("C:/secure/admin.pass"), is_dir=False)
+        self.assertEqual(len(setowners), 1)
+        self.assertIn(crypto.WIN_SID_ADMINS, setowners[0])
         self.assertEqual(len(removed), 1)
         self.assertIn("*S-1-5-21-111-222-1001", removed[0])
         self.assertIn("*S-1-1-0", removed[0])
@@ -291,6 +307,29 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(c_cr, 400)
         self.assertEqual(json.loads(cr_txt)["error"], "bare_pipe_unprotected")
 
+        # Quoted/trailing/test-f tricks cannot bypass pipeline guard; leading unquoted `set -o pipefail` passes (#17)
+        for bad_cmd in (
+            "false | true; echo 'pipefail'",
+            "false | true; test -f /etc/passwd",
+            "false | true; set -o pipefail",
+            "set -o pipefail; set +o pipefail; false | true",
+        ):
+            tr_q = f"# Trick\n\n**Status:** ready-for-agent\n\n**Settling:** {bad_cmd} -- rc=0 => ok\n"
+            c_tr, tr_txt, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
+                "repo": "org/qrepo", "action": "question.modify", "target_path": "questions/04.md",
+                "prev_sha256": "p0", "target_sha256": crypto.norm_content_sha256(tr_q), "target_content": tr_q,
+            }).encode("utf-8"), headers={"Content-Type": "application/json"})
+            self.assertEqual(c_tr, 400, bad_cmd)
+            self.assertEqual(json.loads(tr_txt)["error"], "bare_pipe_unprotected")
+
+        good_pipe_q = "# Guarded\n\n**Status:** ready-for-agent\n\n**Settling:** set -o pipefail; python3 a | grep b -- rc=0 => ok\n"
+        c_gp, gp_txt, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
+            "repo": "org/qrepo", "action": "question.modify", "target_path": "questions/05.md",
+            "prev_sha256": "p0", "target_sha256": crypto.norm_content_sha256(good_pipe_q), "target_content": good_pipe_q,
+        }).encode("utf-8"), headers={"Content-Type": "application/json"})
+        self.assertEqual(c_gp, 200)
+        self.assertEqual(json.loads(gp_txt)["status"], "approved_delegated")
+
         # Dashboard renders FULL hashes, verified badge + target_content, AND unverified warning for summary-only (#7)
         verified_file = '{"verified": true}\n'
         verified_sha = crypto.norm_content_sha256(verified_file)
@@ -362,6 +401,45 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertEqual(fake_sock.timeouts[-1], 10.0)
         finally:
             tls_srv.server_close()
+
+    def test_07_alternating_valid_token_cannot_reset_lockout_and_pending_quota_fairness(self) -> None:
+        # Attacker holding scoped token cannot reset failed owner guesses (#15 / #19)
+        tok_low = self.store.issue_thread_token("low-bot")
+        self.store.bind_keychain_many("low-bot", ["org/r1"])
+        for i in range(4):
+            self.assertEqual(_http_raw(self.url + "/api/pending", headers={"X-Approver-Pass": f"bad-{i}"})[0], 403)
+            self.assertEqual(_http_raw(self.url + "/api/pending", headers={"Authorization": f"Bearer {tok_low}"})[0], 200)
+        # 5th failure still locks out the IP -> 6th guess is 429 even for valid owner passphrase
+        self.assertEqual(_http_raw(self.url + "/api/pending", headers={"X-Approver-Pass": "bad-4"})[0], 403)
+        self.assertEqual(_http_raw(self.url + "/api/pending", headers={"X-Approver-Pass": self.owner_pw})[0], 429)
+
+        # Per-repo pending quota bounds DB growth & fair listing prevents dashboard displacement (#14 / #18)
+        for i in range(MAX_PENDING_PER_REPO):
+            self.store.submit_request({
+                "repo": "org/flood", "action": "gate.off", "target_path": f"f-{i}.json",
+                "prev_sha256": "NONE", "target_sha256": f"{i + 1:064x}",
+            })
+        # Dedup of already-pending item still succeeds with 200
+        c_dup, _, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
+            "repo": "org/flood", "action": "gate.off", "target_path": "f-0.json",
+            "prev_sha256": "NONE", "target_sha256": f"{1:064x}",
+        }).encode("utf-8"), headers={"Content-Type": "application/json"})
+        self.assertEqual(c_dup, 200)
+        # Exceeding per-repo cap fails with 429 quota_exceeded
+        c_q, b_q, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
+            "repo": "org/flood", "action": "gate.off", "target_path": "overflow.json",
+            "prev_sha256": "NONE", "target_sha256": "f" * 64,
+        }).encode("utf-8"), headers={"Content-Type": "application/json"})
+        self.assertEqual(c_q, 429)
+        self.assertEqual(json.loads(b_q)["error"], "quota_exceeded")
+
+        # Victim repo still surfaces in small-limit fair pending list even behind noisy repos
+        self.store.submit_request({
+            "repo": "org/victim", "action": "seal.core", "target_path": "secrets.json",
+            "prev_sha256": "NONE", "target_sha256": "c" * 64,
+        })
+        listed_repos = {r["repo"] for r in self.store.list_requests(frozenset({"*"}), status="pending", limit=10)}
+        self.assertIn("org/victim", listed_repos)
 
 
 if __name__ == "__main__":

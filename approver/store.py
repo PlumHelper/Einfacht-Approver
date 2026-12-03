@@ -19,10 +19,16 @@ from typing import Any
 from . import crypto
 
 NON_DELEGABLE_ACTIONS = frozenset({"key.rotate", "suite.switch"})
+MAX_PENDING_PER_REPO = 100
+MAX_PENDING_TOTAL = 2000
+PENDING_TTL_SEC = 7 * 86400
+MAX_HISTORY_ROWS = 5000
 _AUTH_WINDOW_SEC = 60
 _AUTH_MAX_FAILURES = 5
 _AUTH_LOCKOUT_SEC = 60
 _AUTH_TRACKED_IPS_MAX = 4096
+_SUBMIT_WINDOW_SEC = 60
+_SUBMIT_MAX_PER_IP = 240
 
 _SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -114,6 +120,10 @@ class ForbiddenError(Exception):
     """Raised when an approver lacks RBAC permission for the target repo/action."""
 
 
+class QuotaExceededError(Exception):
+    """Raised when pending request queue or storage quotas are exceeded."""
+
+
 class ApproverStore:
     """Thread-safe SQLite WAL store for multi-repo Ed25519 approvals."""
 
@@ -137,6 +147,7 @@ class ApproverStore:
         self._auth_rate_lock = threading.Lock()
         self._auth_failures: dict[str, list[float]] = {}
         self._auth_locked_until: dict[str, float] = {}
+        self._submit_times: dict[str, list[float]] = {}
         self._harden_pass_paths()
         self._init_db()
 
@@ -149,10 +160,20 @@ class ApproverStore:
                 is_shared_root = len(parent_res.parts) <= 2 or parent_res == tmp_root
             except OSError:
                 is_shared_root = True
+            if not is_shared_root and not parent.exists() and crypto.is_windows_admin():
+                parent.mkdir(parents=True, exist_ok=True)
             if parent.is_dir() and not is_shared_root:
                 crypto.restrict_private_path(parent, is_dir=True)
         if self.pass_file.is_file():
             crypto.restrict_private_path(self.pass_file, is_dir=False)
+
+    @staticmethod
+    def _prune_ip_bucket(buckets: dict[str, list[float]], client_ip: str, cutoff: float) -> None:
+        if len(buckets) >= _AUTH_TRACKED_IPS_MAX and client_ip not in buckets:
+            for ip in [k for k, ts in buckets.items() if not ts or ts[-1] <= cutoff]:
+                buckets.pop(ip, None)
+            if len(buckets) >= _AUTH_TRACKED_IPS_MAX:
+                buckets.pop(next(iter(buckets)), None)
 
     def auth_rate_allowed(self, client_ip: str, *, now: float | None = None) -> bool:
         """True iff `client_ip` is not currently locked out after repeated auth failures."""
@@ -169,15 +190,9 @@ class ApproverStore:
         t = time.monotonic() if now is None else now
         cutoff = t - _AUTH_WINDOW_SEC
         with self._auth_rate_lock:
-            if len(self._auth_failures) >= _AUTH_TRACKED_IPS_MAX and client_ip not in self._auth_failures:
-                stale_ips = [ip for ip, ts in self._auth_failures.items() if not ts or ts[-1] <= cutoff]
-                for ip in stale_ips:
-                    self._auth_failures.pop(ip, None)
-                    self._auth_locked_until.pop(ip, None)
-                if len(self._auth_failures) >= _AUTH_TRACKED_IPS_MAX:
-                    oldest_ip = next(iter(self._auth_failures))
-                    self._auth_failures.pop(oldest_ip, None)
-                    self._auth_locked_until.pop(oldest_ip, None)
+            self._prune_ip_bucket(self._auth_failures, client_ip, cutoff)
+            for stale_ip in [k for k, u in self._auth_locked_until.items() if u <= t]:
+                self._auth_locked_until.pop(stale_ip, None)
             recent = [x for x in self._auth_failures.get(client_ip, ()) if x > cutoff]
             recent.append(t)
             self._auth_failures[client_ip] = recent
@@ -186,11 +201,19 @@ class ApproverStore:
                 return True
             return False
 
-    def record_auth_success(self, client_ip: str) -> None:
-        """Clear failed-auth counters for `client_ip` after a successful credential check."""
+    def submit_rate_allowed(self, client_ip: str, *, now: float | None = None) -> bool:
+        """Enforce sliding-window `POST /requests` rate limit per `client_ip`."""
+        t = time.monotonic() if now is None else now
+        cutoff = t - _SUBMIT_WINDOW_SEC
         with self._auth_rate_lock:
-            self._auth_failures.pop(client_ip, None)
-            self._auth_locked_until.pop(client_ip, None)
+            self._prune_ip_bucket(self._submit_times, client_ip, cutoff)
+            recent = [x for x in self._submit_times.get(client_ip, ()) if x > cutoff]
+            if len(recent) >= _SUBMIT_MAX_PER_IP:
+                self._submit_times[client_ip] = recent
+                return False
+            recent.append(t)
+            self._submit_times[client_ip] = recent
+            return True
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -556,6 +579,30 @@ class ApproverStore:
             "suite_seq": ApproverStore._parse_suite_seq(body.get("suite_seq")),
         }
 
+    def _enforce_queue_bounds_in_tx(self, c: sqlite3.Connection, repo: str, now: int) -> None:
+        c.execute(
+            """UPDATE requests
+               SET status='expired', deny_reason='expired unreviewed request', decided_by='system:ttl', decided_at=?
+               WHERE status='pending' AND created_at <= ?""",
+            (now, now - PENDING_TTL_SEC),
+        )
+        c.execute(
+            """DELETE FROM requests WHERE id IN (
+                   SELECT id FROM requests
+                   WHERE status IN ('denied', 'withdrawn', 'superseded', 'expired')
+                      OR (status IN ('approved', 'approved_delegated') AND created_at <= ?)
+                   ORDER BY created_at DESC, rowid DESC
+                   LIMIT -1 OFFSET ?
+               )""",
+            (now - 86400, MAX_HISTORY_ROWS),
+        )
+        repo_cnt = int(c.execute("SELECT COUNT(*) FROM requests WHERE repo=? AND status='pending'", (repo,)).fetchone()[0])
+        if repo_cnt >= MAX_PENDING_PER_REPO:
+            raise QuotaExceededError(f"pending quota exceeded for {repo} (limit={MAX_PENDING_PER_REPO})")
+        tot_cnt = int(c.execute("SELECT COUNT(*) FROM requests WHERE status='pending'").fetchone()[0])
+        if tot_cnt >= MAX_PENDING_TOTAL:
+            raise QuotaExceededError(f"global pending quota exceeded (limit={MAX_PENDING_TOTAL})")
+
     def _submit_one_in_tx(self, c: sqlite3.Connection, fields: dict[str, Any],
                            now: int) -> tuple[dict[str, Any], bool, bool]:
         """Insert or reuse one request in an active tx. Returns `(row_dict, is_new_pending, was_inserted)`."""
@@ -567,6 +614,7 @@ class ApproverStore:
         reused = self._reuse_existing_in_tx(c, key_fields, suite_seq, now)
         if reused is not None:
             return reused[0], reused[1], False
+        self._enforce_queue_bounds_in_tx(c, fields["repo"], now)
 
         cnt_row = c.execute("SELECT last_seq FROM repo_counters WHERE repo=?", (fields["repo"],)).fetchone()
         next_num = (int(cnt_row["last_seq"]) if cnt_row else 0) + 1
@@ -660,6 +708,28 @@ class ApproverStore:
             ).fetchone()
         return self._row_to_dict(row) if row is not None else None
 
+    @staticmethod
+    def _fair_round_robin_rows(rows: list[sqlite3.Row], limit: int) -> list[sqlite3.Row]:
+        if len(rows) <= limit:
+            return rows
+        by_repo: dict[str, list[sqlite3.Row]] = {}
+        for r in rows:
+            by_repo.setdefault(str(r["repo"]), []).append(r)
+        picked: list[sqlite3.Row] = []
+        idx = 0
+        while len(picked) < limit:
+            added = False
+            for rlist in by_repo.values():
+                if idx < len(rlist):
+                    picked.append(rlist[idx])
+                    added = True
+                    if len(picked) >= limit:
+                        break
+            if not added:
+                break
+            idx += 1
+        return picked
+
     def list_requests(self, allowed_repos: frozenset[str], status: str | None = None,
                       limit: int = 200) -> list[dict[str, Any]]:
         if not allowed_repos:
@@ -674,12 +744,14 @@ class ApproverStore:
             clauses.append("status=?")
             params.append(status)
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-        params.append(limit)
+        fetch_lim = MAX_PENDING_TOTAL if status == "pending" else limit
+        params.append(fetch_lim)
         rows = self._conn().execute(
-            f"SELECT * FROM requests {where}ORDER BY created_at DESC LIMIT ?",  # noqa: S608 - `where` is built from fixed fragments, values are bound
+            f"SELECT * FROM requests {where}ORDER BY created_at DESC, rowid DESC LIMIT ?",  # noqa: S608 - `where` is built from fixed fragments, values are bound
             params,
         ).fetchall()
-        return [self._row_to_dict(r) for r in rows]
+        chosen = self._fair_round_robin_rows(rows, limit) if status == "pending" else rows[:limit]
+        return [self._row_to_dict(r) for r in chosen]
 
     @staticmethod
     def _check_decide_auth(req: dict[str, Any], mode: str, approver: str,

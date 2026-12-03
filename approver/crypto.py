@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -110,7 +111,15 @@ _SDDL_ALIAS_TO_SID = {
 }
 
 
-def _read_icacls_trustees(icacls_exe: str, path: Path) -> set[str] | None:
+def _parse_sddl_security(sddl: str) -> tuple[str | None, set[str]]:
+    owner: str | None = None
+    m = re.search(r"O:([^:]+?)(?=(?:G:|D:|S:|$))", sddl)
+    if m:
+        owner = m.group(1).strip() or None
+    return owner, _parse_sddl_trustees(sddl)
+
+
+def _read_icacls_security(icacls_exe: str, path: Path) -> tuple[str | None, set[str]] | None:
     with tempfile.TemporaryDirectory() as td:
         acl_file = Path(td) / "acl.txt"
         save_res = subprocess.run([icacls_exe, str(path), "/save", str(acl_file)], check=False, capture_output=True, text=True)  # noqa: S603
@@ -122,15 +131,16 @@ def _read_icacls_trustees(icacls_exe: str, path: Path) -> set[str] | None:
         raw = acl_file.read_bytes()
         text = raw.decode("utf-16-le").lstrip("\ufeff") if b"\x00" in raw else raw.decode("utf-8", errors="replace")
         for ln in text.splitlines():
-            if "D:" in ln:
-                return _parse_sddl_trustees(ln)
-    return set()
+            if "D:" in ln or "O:" in ln:
+                return _parse_sddl_security(ln)
+    return None, set()
 
 
 def _extra_remove_sids(icacls_exe: str, path: Path, allowed: set[str]) -> list[str]:
-    trustees = _read_icacls_trustees(icacls_exe, path)
-    if trustees is None:
+    sec = _read_icacls_security(icacls_exe, path)
+    if sec is None:
         return []
+    _owner, trustees = sec
     targets: list[str] = []
     for tr in sorted(trustees - allowed):
         if tr.startswith("S-1-"):
@@ -149,7 +159,7 @@ def restrict_windows_acl(
     public_read: bool = False,
     inherit_users_read: bool = True,
 ) -> list[str]:
-    """Run `icacls` to restrict `path` ACLs to language-neutral `SYSTEM` (`*S-1-5-18`) and `Administrators` (`*S-1-5-32-544`)."""
+    """Run `icacls` to set owner to `Administrators` and restrict ACLs to `SYSTEM` + `Administrators`."""
     dir_mode = path.is_dir() if is_dir is None else is_dir
     cmd = build_icacls_command(
         path,
@@ -157,13 +167,16 @@ def restrict_windows_acl(
         public_read=public_read,
         inherit_users_read=inherit_users_read,
     )
+    own_res = subprocess.run([cmd[0], str(path), "/setowner", WIN_SID_ADMINS], check=False, capture_output=True, text=True)  # noqa: S603
+    if own_res.returncode != 0:
+        detail = (own_res.stderr or own_res.stdout or f"rc={own_res.returncode}").strip()
+        raise PermissionError(f"icacls /setowner failed for {path}: {detail}")
     res = subprocess.run(cmd, check=False, capture_output=True, text=True)  # noqa: S603
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
         raise PermissionError(f"icacls failed for {path}: {detail}")
-    allowed = {"SY", "S-1-5-18", "BA", "S-1-5-32-544", "LA"}
-    if public_read:
-        allowed |= {"BU", "S-1-5-32-545"}
+    admin_sids = {"SY", "S-1-5-18", "BA", "S-1-5-32-544", "LA"}
+    allowed = admin_sids | {"BU", "S-1-5-32-545"} if public_read else admin_sids
     base_remove = ["*S-1-3-4", "*S-1-5-11", "*S-1-1-0"] if public_read else ["*S-1-3-4", WIN_SID_USERS, "*S-1-5-11", "*S-1-1-0"]
     extra = _extra_remove_sids(cmd[0], path, allowed)
     remove_sids = list(dict.fromkeys([*base_remove, *extra]))
@@ -171,9 +184,13 @@ def restrict_windows_acl(
     if rem.returncode != 0:
         detail = (rem.stderr or rem.stdout or f"rc={rem.returncode}").strip()
         raise PermissionError(f"icacls remove failed for {path}: {detail}")
-    post = _read_icacls_trustees(cmd[0], path)
-    if post is not None and not post.issubset(allowed):
-        raise PermissionError(f"unexpected ACL trustees remain on {path}: {sorted(post - allowed)}")
+    post = _read_icacls_security(cmd[0], path)
+    if post is not None:
+        post_owner, post_trustees = post
+        if post_owner is not None and post_owner not in admin_sids:
+            raise PermissionError(f"non-admin owner {post_owner!r} remains on {path}")
+        if not post_trustees.issubset(allowed):
+            raise PermissionError(f"unexpected ACL trustees remain on {path}: {sorted(post_trustees - allowed)}")
     return cmd
 
 
