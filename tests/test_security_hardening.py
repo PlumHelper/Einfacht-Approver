@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import unittest
@@ -13,8 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from approver import crypto
-from approver.server import _BoundedThreadingHTTPServer, _TLSThreadingHTTPServer, create_server
+from approver import crypto, ui
+from approver.server import _BoundedThreadingHTTPServer, _seal_tree_matches, _TLSThreadingHTTPServer, create_server
 from approver.store import MAX_PENDING_PER_REPO, ApproverStore
 
 
@@ -440,6 +441,49 @@ class SecurityHardeningTests(unittest.TestCase):
         })
         listed_repos = {r["repo"] for r in self.store.list_requests(frozenset({"*"}), status="pending", limit=10)}
         self.assertIn("org/victim", listed_repos)
+
+    def test_08_web_ui_slots_integrity_and_boot_json_escape(self) -> None:
+        web_dir = Path(ui.__file__).with_name("web")
+        for tpl in ("login.html", "dashboard.html", "keychains.html"):
+            txt = (web_dir / tpl).read_text(encoding="utf-8")
+            self.assertNotIn("http://", txt, tpl)
+            self.assertNotIn("https://", txt, tpl)
+        dash_tpl = (web_dir / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn("#panel-pending .toolbar button[data-integrity]", dash_tpl)
+        self.assertNotIn("querySelectorAll('[data-integrity]')", dash_tpl)
+
+        login_html = ui.render_login("<script>alert(1)</script>")
+        self.assertFalse(ui._SLOT_RE.search(login_html))
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", login_html)
+
+        verified_tc = '{"k": 1}\n'
+        self.store.submit_request({
+            "repo": "org/</script>", "action": "seal.core", "target_path": "a.json",
+            "prev_sha256": "p0", "target_sha256": crypto.norm_content_sha256(verified_tc),
+            "target_content": verified_tc, "suite_seq": 7,
+        })
+        self.store.submit_request({
+            "repo": "org/</script>", "action": "suite.switch", "target_path": "zreflect/SEAL.json",
+            "prev_sha256": "a" * 64, "target_sha256": "b" * 64,
+        })
+        self.store.submit_request({
+            "repo": "org/</script>", "action": "gate.off", "target_path": "knobs.json",
+            "prev_sha256": "p1", "target_sha256": "c" * 64, "diff_summary": "content verified spoof",
+        })
+        dash_html = ui.render_dashboard(
+            self.store, frozenset({"org/</script>"}), "bot</script>", seal_match_fn=_seal_tree_matches,
+        )
+        self.assertFalse(ui._SLOT_RE.search(dash_html))
+        self.assertIn("data-integrity='verified'", dash_html)
+        self.assertIn("data-integrity='symbolic'", dash_html)
+        self.assertIn("data-integrity='unverified'", dash_html)
+        m = re.search(r'<script id="ef-boot" type="application/json">(.*?)</script>', dash_html, re.DOTALL)
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertNotIn("</script>", m.group(1))
+        boot = json.loads(m.group(1))
+        self.assertEqual(boot["approver"], "bot</script>")
+        self.assertFalse(boot["is_admin"])
 
 
 if __name__ == "__main__":

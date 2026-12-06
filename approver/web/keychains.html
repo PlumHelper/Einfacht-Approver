@@ -1,0 +1,27 @@
+<section class="m3-card kc-section" id="kc-section" aria-label="Admin Keychains">
+  <div class="section-head">
+    <h3>Thread Keychains (Bind Many Repos &amp; Issue Token — Admin Only)</h3>
+    <span class="badge badge-accent">Wildcard Owner</span>
+  </div>
+  <div class="kc-banner"><!--BANNER_BLOCK--></div>
+  <form method="post" action="/keychain" class="m3-card-tier2 kc-form" id="kc-bind-form">
+    <div class="kc-grid">
+      <label class="field-group">
+        <span class="field-label">Thread ID</span>
+        <input class="text-input" name="approver" placeholder="T3CODE_THREAD_ID" required>
+      </label>
+      <label class="field-group">
+        <span class="field-label">Repos (comma / space / newline separated)</span>
+        <textarea class="text-input kc-textarea" name="repos" rows="3" placeholder="ArchivalEra/Einfacht, org/repo-01, org/repo-02"></textarea>
+      </label>
+    </div>
+    <label class="kc-check">
+      <input type="checkbox" name="issue_token" value="1" checked>
+      <span>Issue / rotate thread token (saved for admin copy anytime)</span>
+    </label>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <button type="submit" class="btn-primary">Bind Repos &amp; Issue Token</button>
+    </div>
+  </form>
+  <ul class="kc-list" id="kc-rows"><!--KEYCHAIN_ROWS--></ul>
+</section>

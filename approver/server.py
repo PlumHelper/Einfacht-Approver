@@ -13,8 +13,8 @@ import threading
 import urllib.parse
 from typing import Any
 
-from . import crypto
-from .store import NON_DELEGABLE_ACTIONS, ApproverStore, ForbiddenError, QuotaExceededError, can_access_repo
+from . import crypto, ui
+from .store import ApproverStore, ForbiddenError, QuotaExceededError, can_access_repo
 
 _PUBLIC_SUBMIT_FIELDS = frozenset({
     "id", "display_id", "repo", "action", "target_path",
@@ -25,87 +25,10 @@ _MAX_CONCURRENT_REQUESTS = 128
 _LEGACY_SUBMIT_CONTENT_TRUNCATION = 32000
 
 
-def _render_login(error: str = "") -> str:
-    err_html = f"<p style='color:#c00'>{html.escape(error)}</p>" if error else ""
-    return (
-        "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>Einfacht Approver Login</title></head>"
-        "<body style='font-family:sans-serif;max-width:480px;margin:40px auto;padding:0 16px'>"
-        "<h2>Einfacht Isolated Approver v2</h2>"
-        f"{err_html}"
-        "<form method='post' action='/login'>"
-        "<label>Approver Passphrase:<br>"
-        "<input type='password' name='passphrase' style='width:100%;padding:8px;margin:8px 0'></label><br>"
-        "<button type='submit' style='padding:10px 16px'>Sign in</button>"
-        "</form></body></html>"
-    )
-
-
 def _parse_repos_field(raw_val: Any) -> list[str]:
     if isinstance(raw_val, list):
         return [str(x).strip() for x in raw_val if str(x).strip()]
     return [x.strip() for x in re.split(r"[\s,]+", str(raw_val or "")) if x.strip()]
-
-
-def _render_keychains_section(store: ApproverStore, allowed_repos: frozenset[str],
-                              banner: str = "") -> str:
-    if "*" not in allowed_repos:
-        return ""
-    keychains = store.list_all_keychains()
-    tokens = store.list_thread_tokens(allowed_repos)
-    kc_rows = []
-    for tid in sorted(set(keychains) | set(tokens)):
-        repos = keychains.get(tid, [])
-        tok = tokens.get(tid, "")
-        chips = " ".join(
-            f"<form method='post' action='/keychain/unbind' style='display:inline;margin-right:6px'>"
-            f"<input type='hidden' name='approver' value='{html.escape(tid)}'>"
-            f"<input type='hidden' name='repo' value='{html.escape(r)}'>"
-            f"<code>{html.escape(r)}</code> <button type='submit' style='font-size:11px'>×</button></form>"
-            for r in repos
-        ) or "<span style='color:#888;font-size:12px'>(no repos bound)</span>"
-        if tok:
-            tok_html = (
-                f"<div style='margin-top:4px;font-size:12px'>"
-                f"Token: <code style='background:#f3f3f3;padding:2px 6px;border-radius:4px;user-select:all'>{html.escape(tok)}</code> "
-                f"<button type='button' data-copy='{html.escape(tok)}' onclick='efCopy(this)' "
-                f"style='font-size:11px;padding:2px 8px;cursor:pointer'>Copy Token</button> "
-                f"<form method='post' action='/keychain' style='display:inline;margin-left:4px'>"
-                f"<input type='hidden' name='approver' value='{html.escape(tid)}'>"
-                f"<input type='hidden' name='issue_token' value='1'>"
-                f"<button type='submit' style='font-size:11px;padding:2px 6px'>Rotate Token</button></form>"
-                f"</div>"
-            )
-        else:
-            tok_html = (
-                f"<div style='margin-top:4px;font-size:12px;color:#777'>"
-                f"Token: <span>(not stored / legacy hash)</span> "
-                f"<form method='post' action='/keychain' style='display:inline;margin-left:4px'>"
-                f"<input type='hidden' name='approver' value='{html.escape(tid)}'>"
-                f"<input type='hidden' name='issue_token' value='1'>"
-                f"<button type='submit' style='font-size:11px;padding:2px 6px'>Generate Token</button></form>"
-                f"</div>"
-            )
-        kc_rows.append(
-            f"<li style='margin-bottom:10px'><b><code>{html.escape(tid)}</code></b>: {chips}{tok_html}</li>"
-        )
-    banner_html = (
-        f"<div style='background:#eef7ee;border:1px solid #4a8;padding:10px;border-radius:6px;margin:10px 0'>{banner}</div>"
-        if banner else ""
-    )
-    return (
-        "<h3>Thread Keychains (Bind Many Repos &amp; Issue Token — Admin Only)</h3>"
-        f"{banner_html}"
-        "<form method='post' action='/keychain' style='border:1px solid #ccc;padding:12px;border-radius:8px;margin-bottom:12px'>"
-        "<div style='margin-bottom:8px'><label>Thread ID:<br>"
-        "<input name='approver' placeholder='T3CODE_THREAD_ID' style='width:100%;padding:6px'></label></div>"
-        "<div style='margin-bottom:8px'><label>Repos (comma / space / newline separated):<br>"
-        "<textarea name='repos' rows='3' placeholder='ArchivalEra/Einfacht, org/repo-01, org/repo-02' style='width:100%;padding:6px'></textarea></label></div>"
-        "<label><input type='checkbox' name='issue_token' value='1' checked> Issue / rotate thread token (saved for admin copy anytime)</label><br><br>"
-        "<button type='submit' style='padding:8px 14px'>Bind Repos &amp; Issue Token</button>"
-        "</form>"
-        f"<ul>{''.join(kc_rows) or '<li>No thread keychains bound yet.</li>'}</ul>"
-    )
 
 
 def _seal_tree_matches(tc: str, target_sha: str) -> bool:
@@ -120,118 +43,6 @@ def _seal_tree_matches(tc: str, target_sha: str) -> bool:
         return False
     computed = hashlib.sha256(crypto.canonical_bytes(files)).hexdigest()
     return str(data.get("tree_sha256") or "") == target_sha and computed == target_sha
-
-
-def _request_content_badge(r: dict[str, Any]) -> tuple[bool, str, str]:
-    tc = str(r.get("target_content") or "")
-    tsha = str(r.get("target_sha256") or "")
-    action = str(r.get("action") or "")
-    tpath = str(r.get("target_path") or "")
-    if tc and crypto.norm_content_sha256(tc) == tsha:
-        return True, "CONTENT VERIFIED (sha256 matches target_sha256)", "#1b6e2d"
-    if tpath == "zreflect/SEAL.json" and tc and _seal_tree_matches(tc, tsha):
-        return True, "SEAL TREE DIGEST PRESENT (verify target_content before signing)", "#1b6e2d"
-    if action in ("key.rotate", "suite.switch", "principles.disable") or tsha in ("DELETED", "off", "on", "NONE"):
-        return False, "SYMBOLIC / DIGEST TARGET (no raw file hash binding)", "#8a5300"
-    return False, "UNVERIFIED SUMMARY (target_content missing, truncated, or hash mismatch — inspect hashes carefully)", "#b00"
-
-
-def _render_dashboard(store: ApproverStore, allowed_repos: frozenset[str], approver: str,
-                      banner: str = "") -> str:
-    pending = store.list_requests(allowed_repos, status="pending", limit=200)
-    delegs, revoked = store.list_delegations(allowed_repos)
-    rev_set = set(revoked)
-    cards = []
-    for r in pending:
-        suite_line = f" · seq: <code>{r['suite_seq']}</code>" if r.get("suite_seq") is not None else ""
-        deleg_btn = (
-            "" if r["action"] in NON_DELEGABLE_ACTIONS
-            else f"<button name='mode' value='delegate_30m' style='padding:8px 12px'>Delegate 30m ({html.escape(r['action'])})</button>"
-        )
-        verified, badge_txt, badge_color = _request_content_badge(r)
-        tc = str(r.get("target_content") or "")
-        tc_status = "" if verified else " — UNVERIFIED"
-        tc_block = (
-            f"<details style='margin:6px 0'><summary style='cursor:pointer;font-size:12px'>"
-            f"Target content ({len(tc)} chars{tc_status})</summary>"
-            f"<pre style='background:#f9f9f9;border:1px solid #ddd;padding:8px;max-height:260px;overflow:auto'>"
-            f"{html.escape(tc)}</pre></details>"
-            if tc else "<div style='font-size:12px;color:#888'>(no target_content supplied)</div>"
-        )
-        sum_label = "Diff summary:" if verified else "Agent-reported summary (UNVERIFIED):"
-        cards.append(
-            f"<div style='border:1px solid #999;border-radius:8px;padding:12px;margin:12px 0'>"
-            f"<div><b>{html.escape(r.get('display_id', r['id']))}</b> · Action: <code>{html.escape(r['action'])}</code>{suite_line}</div>"
-            f"<div>Repo: <code>{html.escape(r['repo'])}</code> · Agent: <code>{html.escape(r['agent_id'])}</code></div>"
-            f"<div>File: <code>{html.escape(r['target_path'])}</code></div>"
-            f"<div style='font-size:12px;font-weight:bold;color:{badge_color};margin:4px 0'>{html.escape(badge_txt)}</div>"
-            f"<div style='font-size:12px;color:#555;word-break:break-all'>"
-            f"prev: <code>{html.escape(r['prev_sha256'])}</code><br>"
-            f"target: <code>{html.escape(r['target_sha256'])}</code></div>"
-            f"{tc_block}"
-            f"<div style='font-size:12px;color:#555;margin-top:4px'>{sum_label}</div>"
-            f"<pre style='background:#f6f6f6;padding:8px;overflow:auto'>{html.escape(r['diff_summary'])}</pre>"
-            f"<form method='post' action='/approve' style='display:flex;gap:8px;flex-wrap:wrap'>"
-            f"<input type='hidden' name='req_id' value='{html.escape(r['id'])}'>"
-            f"<button name='mode' value='single' style='padding:8px 12px'>Approve Once</button>"
-            f"{deleg_btn}"
-            f"<input type='text' name='deny_reason' placeholder='Deny reason' style='padding:6px;flex:1;min-width:180px'>"
-            f"<button name='mode' value='deny' style='padding:8px 12px;color:#b00'>Deny</button>"
-            f"</form></div>"
-        )
-    deleg_rows = [
-        f"<li><code>{html.escape(d['id'])}</code> · {html.escape(d['repo'])} · {html.escape(d['action'])}"
-        + (" <b>[REVOKED]</b>" if d["id"] in rev_set else
-           f" <form method='post' action='/revoke' style='display:inline'>"
-           f"<input type='hidden' name='id' value='{html.escape(d['id'])}'>"
-           f"<button type='submit'>Revoke</button></form>")
-        + "</li>"
-        for d in delegs
-    ]
-    return (
-        "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>Einfacht Approver v2</title></head>"
-        "<body style='font-family:sans-serif;max-width:760px;margin:24px auto;padding:0 16px'>"
-        "<div style='display:flex;justify-content:space-between;align-items:center'>"
-        f"<h2>Einfacht Approver v2</h2>"
-        "<form method='post' action='/logout'><button type='submit'>Sign out</button></form></div>"
-        f"<p style='color:#555'>Approver: <b>{html.escape(approver)}</b> · Repos: <code>{html.escape(', '.join(sorted(allowed_repos)))}</code></p>"
-        f"<h3>Pending Requests ({len(cards)})</h3>"
-        f"{''.join(cards) or '<p>No pending requests.</p>'}"
-        f"<h3>Active Delegations ({len(deleg_rows)})</h3>"
-        f"<ul>{''.join(deleg_rows) or '<li>None</li>'}</ul>"
-        f"{_render_keychains_section(store, allowed_repos, banner)}"
-        "<script>"
-        "if('scrollRestoration' in history){history.scrollRestoration='manual';}"
-        "function efCopy(btn){"
-        "var t=btn.getAttribute('data-copy')||'';"
-        "var done=function(){var o=btn.textContent;btn.textContent='Copied!';setTimeout(function(){btn.textContent=o;},1200);};"
-        "if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done).catch(function(){efFallbackCopy(t,done);});}"
-        "else{efFallbackCopy(t,done);}"
-        "}"
-        "function efFallbackCopy(t,done){"
-        "var ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';"
-        "document.body.appendChild(ta);ta.select();try{document.execCommand('copy');}catch(e){}document.body.removeChild(ta);done();"
-        "}"
-        "document.addEventListener('submit',function(e){"
-        "var f=e.target;if(!f||f.tagName!=='FORM')return;"
-        "var act=f.getAttribute('action')||'';"
-        "if(act==='/logout'||act==='/login')return;"
-        "e.preventDefault();"
-        "var x=window.scrollX,y=window.scrollY;"
-        "var fd=new FormData(f);"
-        "if(e.submitter&&e.submitter.name){fd.set(e.submitter.name,e.submitter.value||'');}"
-        "var body=new URLSearchParams();fd.forEach(function(v,k){body.append(k,v);});"
-        "fetch(act,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body.toString(),credentials:'same-origin'})"
-        ".then(function(r){return r.text();})"
-        ".then(function(h){"
-        "var doc=new DOMParser().parseFromString(h,'text/html');"
-        "if(doc&&doc.body){document.body.innerHTML=doc.body.innerHTML;history.replaceState(null,'','/');window.scrollTo(x,y);}"
-        "});"
-        "});"
-        "</script>"
-        "</body></html>"
-    )
 
 
 class _ApproverHandler(http.server.BaseHTTPRequestHandler):
@@ -360,7 +171,11 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         path, qs = parsed.path, urllib.parse.parse_qs(parsed.query)
         if path == "/":
             ident = self._current_identity()
-            self._html(200, _render_dashboard(self.store, ident[1], ident[0]) if ident else _render_login())
+            page = (
+                ui.render_dashboard(self.store, ident[1], ident[0], seal_match_fn=_seal_tree_matches)
+                if ident else ui.render_login()
+            )
+            self._html(200, page)
         elif path == "/pubkey":
             self._json(200, self.store.pubkey_payload())
         elif path == "/revocations":
@@ -489,7 +304,7 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
     def _post_login(self, raw: str) -> None:
         ip = self._client_ip()
         if not self.store.auth_rate_allowed(ip):
-            self._html(429, _render_login("Too many failed login attempts. Try again later."))
+            self._html(429, ui.render_login("Too many failed login attempts. Try again later."))
             return
         data = self._parse_json_or_form(raw)
         secret_val = str(data.get("passphrase") or "").strip()
@@ -500,7 +315,7 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
             tok_hit = self.store.authenticate_bearer(secret_val)
             if not tok_hit:
                 self.store.record_auth_failure(ip)
-                self._html(401, _render_login("Invalid passphrase"))
+                self._html(401, ui.render_login("Invalid passphrase"))
                 return
             tok = self.store.create_session(tok_hit[0], auth_kind="token", cred_hash=tok_hit[2])
         sec = "; Secure" if self.is_tls else ""
@@ -544,7 +359,9 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
             msg = f"Bound <code>{html.escape(ap_name)}</code> → <code>{html.escape(', '.join(bound or ['(unchanged)']))}</code>"
             if issued_tok:
                 msg += f"<br>Token (copy into <code>request_secret</code>): <code>{html.escape(issued_tok)}</code>"
-            self._html(200, _render_dashboard(self.store, ident[1], ident[0], banner=msg))
+            self._html(200, ui.render_dashboard(
+                self.store, ident[1], ident[0], banner=msg, seal_match_fn=_seal_tree_matches,
+            ))
             return
         out: dict[str, Any] = {"approver": ap_name, "repos": bound, "bound": True}
         if issued_tok:

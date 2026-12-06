@@ -1,0 +1,2123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Einfacht Approver v2</title>
+  <style>
+    :root {
+      --hue: 248;
+      --base-font-size: 16px;
+
+      /* M3E 4-tier low-chroma oklch surfaces */
+      --surface-0: oklch(0.985 0.006 var(--hue));
+      --surface-1: oklch(0.968 0.010 var(--hue));
+      --surface-2: oklch(0.946 0.014 var(--hue));
+      --surface-3: oklch(0.922 0.018 var(--hue));
+
+      --ink-1: oklch(0.20 0.020 var(--hue));
+      --ink-2: oklch(0.42 0.020 var(--hue));
+      --ink-3: oklch(0.58 0.015 var(--hue));
+
+      --hairline: color-mix(in oklab, var(--ink-1) 10%, transparent);
+      --hairline-strong: color-mix(in oklab, var(--ink-1) 18%, transparent);
+
+      --accent: oklch(0.54 0.14 var(--hue));
+      --accent-soft: color-mix(in oklab, var(--accent) 12%, var(--surface-0));
+      --accent-ink: oklch(0.99 0.005 var(--hue));
+
+      --ai-hue: calc(var(--hue) - 52);
+      --ai-ink: oklch(0.46 0.11 var(--ai-hue));
+      --ai-bg: color-mix(in oklab, var(--ai-ink) 10%, var(--surface-0));
+
+      --ok-ink: oklch(0.46 0.12 155);
+      --ok-bg: color-mix(in oklab, var(--ok-ink) 11%, var(--surface-0));
+      --warn-ink: oklch(0.54 0.13 70);
+      --warn-bg: color-mix(in oklab, var(--warn-ink) 12%, var(--surface-0));
+      --err-ink: oklch(0.52 0.16 25);
+      --err-bg: color-mix(in oklab, var(--err-ink) 11%, var(--surface-0));
+
+      --shadow-diffuse: 0 6px 22px -8px color-mix(in oklab, var(--ink-1) 9%, transparent),
+                        0 1px 3px color-mix(in oklab, var(--ink-1) 5%, transparent);
+      --radius-card: 18px;
+      --radius-pill: 999px;
+
+      /* M3 Expressive damped-spring motion curves */
+      --spring-fast-spatial: linear(0, 0.053 3.6%, 0.183 7.1%, 0.349 10.7%, 0.523 14.3%, 0.685 17.9%, 0.823 21.4%, 0.931 25.0%, 1.008 28.6%, 1.058 32.1%, 1.085 35.7%, 1.095 39.3%, 1.091 42.9%, 1.08 46.4%, 1.064 50.0%, 1.048 53.6%, 1.032 57.1%, 1.019 60.7%, 1.008 64.3%, 1 67.9%, 0.995 71.4%, 0.992 75.0%, 0.991 78.6%, 0.991 82.1%, 0.992 85.7%, 0.994 89.3%, 0.995 92.9%, 0.997 96.4%, 1);
+      --spring-fast-spatial-ms: 348ms;
+      --spring-spatial: linear(0, 0.035 3.6%, 0.121 7.1%, 0.232 10.7%, 0.353 14.3%, 0.472 17.9%, 0.582 21.4%, 0.678 25.0%, 0.761 28.6%, 0.828 32.1%, 0.882 35.7%, 0.924 39.3%, 0.955 42.9%, 0.978 46.4%, 0.994 50.0%, 1.004 53.6%, 1.011 57.1%, 1.014 60.7%, 1.015 64.3%, 1.015 67.9%, 1.014 71.4%, 1.012 75.0%, 1.01 78.6%, 1.008 82.1%, 1.007 85.7%, 1.005 89.3%, 1.004 92.9%, 1.003 96.4%, 1);
+      --spring-spatial-ms: 412ms;
+      --spring-fast-effects: linear(0, 0.038 3.6%, 0.124 7.1%, 0.232 10.7%, 0.343 14.3%, 0.449 17.9%, 0.544 21.4%, 0.627 25.0%, 0.698 28.6%, 0.758 32.1%, 0.806 35.7%, 0.846 39.3%, 0.879 42.9%, 0.905 46.4%, 0.925 50.0%, 0.942 53.6%, 0.955 57.1%, 0.965 60.7%, 0.973 64.3%, 0.979 67.9%, 0.984 71.4%, 0.987 75.0%, 0.99 78.6%, 0.993 82.1%, 0.994 85.7%, 0.996 89.3%, 0.997 92.9%, 0.997 96.4%, 1);
+      --spring-fast-effects-ms: 138ms;
+      --spring-effects: linear(0, 0.038 3.6%, 0.124 7.1%, 0.231 10.7%, 0.341 14.3%, 0.447 17.9%, 0.542 21.4%, 0.626 25.0%, 0.697 28.6%, 0.756 32.1%, 0.805 35.7%, 0.845 39.3%, 0.878 42.9%, 0.904 46.4%, 0.925 50.0%, 0.941 53.6%, 0.954 57.1%, 0.964 60.7%, 0.972 64.3%, 0.979 67.9%, 0.983 71.4%, 0.987 75.0%, 0.99 78.6%, 0.992 82.1%, 0.994 85.7%, 0.996 89.3%, 0.997 92.9%, 0.997 96.4%, 1);
+      --spring-effects-ms: 212ms;
+    }
+
+    html {
+      color-scheme: light;
+      font-size: var(--base-font-size);
+      background: var(--surface-0);
+      color: var(--ink-1);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans", sans-serif;
+    }
+
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --surface-0: oklch(0.155 0.012 var(--hue));
+      --surface-1: oklch(0.195 0.015 var(--hue));
+      --surface-2: oklch(0.235 0.018 var(--hue));
+      --surface-3: oklch(0.275 0.020 var(--hue));
+
+      --ink-1: oklch(0.93 0.010 var(--hue));
+      --ink-2: oklch(0.75 0.014 var(--hue));
+      --ink-3: oklch(0.58 0.012 var(--hue));
+
+      --hairline: color-mix(in oklab, var(--ink-1) 12%, transparent);
+      --hairline-strong: color-mix(in oklab, var(--ink-1) 22%, transparent);
+
+      --accent: oklch(0.70 0.13 var(--hue));
+      --accent-soft: color-mix(in oklab, var(--accent) 18%, var(--surface-1));
+      --accent-ink: oklch(0.14 0.02 var(--hue));
+
+      --ai-ink: oklch(0.74 0.11 var(--ai-hue));
+      --ai-bg: color-mix(in oklab, var(--ai-ink) 14%, var(--surface-1));
+
+      --ok-ink: oklch(0.72 0.11 155);
+      --ok-bg: color-mix(in oklab, var(--ok-ink) 16%, var(--surface-1));
+      --warn-ink: oklch(0.76 0.12 72);
+      --warn-bg: color-mix(in oklab, var(--warn-ink) 16%, var(--surface-1));
+      --err-ink: oklch(0.72 0.15 25);
+      --err-bg: color-mix(in oklab, var(--err-ink) 16%, var(--surface-1));
+
+      --shadow-diffuse: 0 8px 24px -8px oklch(0.05 0.01 var(--hue) / 0.55);
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+    body {
+      margin: 0;
+      min-block-size: 100svh;
+      background: var(--surface-0);
+      color: var(--ink-1);
+      line-height: 1.5;
+    }
+
+    @keyframes rise { from { transform: translateY(14px) scale(0.98); } to { transform: none; } }
+    @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes bob { 0%, 100% { transform: translateY(0) rotate(-1.5deg); } 50% { transform: translateY(-6px) rotate(1.5deg); } }
+    @keyframes blink { 0%, 92%, 100% { transform: scaleY(1); } 95% { transform: scaleY(0.1); } }
+    @keyframes ring { from { transform: scale(0.4); opacity: 0.55; } to { transform: scale(2.5); opacity: 0; } }
+    @keyframes blob-drift { 0% { transform: translate(0, 0) rotate(0deg) scale(1); } 50% { transform: translate(10px, -8px) rotate(22deg) scale(1.07); } 100% { transform: translate(0, 0) rotate(0deg) scale(1); } }
+    @keyframes bubble-up { 0% { transform: translateY(0) scale(0.6); opacity: 0; } 20% { opacity: 0.65; } 100% { transform: translateY(-86px) scale(1); opacity: 0; } }
+    @keyframes poke { 0% { transform: scale(1, 1); } 30% { transform: scale(1.16, 0.84); } 100% { transform: scale(1, 1); } }
+    @keyframes wiggle { 0% { transform: rotate(0) scale(0.5); } 45% { transform: rotate(-12deg) scale(1.12); } 100% { transform: rotate(0) scale(1); } }
+    @keyframes ripple { from { transform: translate(-50%, -50%) scale(0); opacity: 0.16; } to { transform: translate(-50%, -50%) scale(1); opacity: 0; } }
+    @keyframes burst-move { from { transform: translate(-50%, -50%) scale(0.2) rotate(var(--r0)); } to { transform: translate(calc(-50% + var(--dx)), calc(-50% + var(--dy) + 28px)) scale(1) rotate(var(--r1)); } }
+    @keyframes burst-fade { 0%, 45% { opacity: 1; } 100% { opacity: 0; } }
+    @keyframes toast-in { from { transform: translateY(20px) scale(0.92); } to { transform: none; } }
+    @keyframes toast-out { to { opacity: 0; transform: translateY(8px) scale(0.96); } }
+    @keyframes dlg-in { from { transform: translateY(20px) scale(0.94); } to { transform: none; } }
+
+    .app-shell {
+      position: relative;
+      min-block-size: 100svh;
+      max-inline-size: 980px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      background: var(--surface-0);
+    }
+
+    .app-shell::before {
+      content: "";
+      position: absolute;
+      inset-inline: 0;
+      inset-block-start: 0;
+      block-size: 260px;
+      background:
+        radial-gradient(110% 90% at 10% 0%, color-mix(in oklab, var(--accent) 10%, transparent), transparent 68%),
+        radial-gradient(90% 80% at 95% 8%, color-mix(in oklab, var(--ai-ink) 7%, transparent), transparent 68%);
+      pointer-events: none;
+    }
+
+    /* Sticky top bar — ONLY non-dialog surface permitted backdrop-filter */
+    .top-bar {
+      position: sticky;
+      top: 0;
+      z-index: 25;
+      background: color-mix(in oklab, var(--surface-0) 84%, transparent);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--hairline);
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand-block {
+      min-inline-size: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .brand-title {
+      margin: 0;
+      font-size: 1.08rem;
+      font-weight: 800;
+      letter-spacing: -0.015em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .brand-drop {
+      transform-origin: 50% 80%;
+      animation: wiggle 860ms var(--spring-fast-spatial) 180ms both;
+      flex-shrink: 0;
+    }
+
+    .identity-bar {
+      font-size: 0.78rem;
+      color: var(--ink-2);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      overflow-wrap: anywhere;
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .main-stage {
+      position: relative;
+      flex: 1;
+      padding: 16px 16px calc(36px + env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .main-stage.is-entering > .anim-stagger {
+      animation: rise var(--spring-spatial-ms) var(--spring-spatial) both, fade-in var(--spring-effects-ms) var(--spring-effects) both;
+      animation-delay: calc(var(--i, 0) * 50ms);
+    }
+
+    /* M3E cards (never backdrop-filter on feed cards) */
+    .m3-card {
+      background: var(--surface-1);
+      border: 1px solid var(--hairline);
+      border-radius: var(--radius-card);
+      box-shadow: var(--shadow-diffuse);
+      padding: 16px;
+    }
+
+    .m3-card-tier2 {
+      background: var(--surface-2);
+      border: 1px solid var(--hairline);
+      border-radius: 14px;
+      padding: 12px;
+    }
+
+    /* Welcome Hero */
+    .hero {
+      position: relative;
+      overflow: hidden;
+      border-radius: 24px;
+      border: 1px solid var(--hairline);
+      background: color-mix(in oklab, var(--accent) 9%, var(--surface-1));
+      padding: 18px 18px 16px;
+      box-shadow: var(--shadow-diffuse);
+    }
+    .hero-blob { position: absolute; pointer-events: none; will-change: transform; }
+    .hero-blob-a {
+      inline-size: 210px; block-size: 175px; inset-inline-end: -46px; inset-block-start: -58px;
+      border-radius: 63% 37% 54% 46% / 55% 48% 52% 45%;
+      background: color-mix(in oklab, var(--accent) 18%, transparent);
+      animation: blob-drift 11s ease-in-out infinite;
+    }
+    .hero-blob-b {
+      inline-size: 130px; block-size: 115px; inset-inline-start: -34px; inset-block-end: -42px;
+      border-radius: 40% 60% 35% 65% / 60% 40% 60% 40%;
+      background: color-mix(in oklab, var(--ai-ink) 14%, transparent);
+      animation: blob-drift 14s ease-in-out infinite reverse;
+    }
+    .bubble {
+      position: absolute; border-radius: 50%; pointer-events: none;
+      inline-size: var(--d); block-size: var(--d);
+      inset-inline-start: var(--x); inset-block-end: 8px;
+      background: color-mix(in oklab, var(--accent) 32%, transparent);
+      opacity: 0;
+      animation: bubble-up 5.6s ease-out infinite;
+      animation-delay: var(--delay);
+    }
+    .hero-body {
+      position: relative;
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .hero-text {
+      min-inline-size: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-inline-end: 36px;
+    }
+    .hero-greet {
+      font-size: 1.24rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      overflow-wrap: break-word;
+    }
+    .hero-sub {
+      font-size: 0.88rem;
+      color: var(--ink-2);
+      line-height: 1.55;
+      overflow-wrap: break-word;
+    }
+    .hero-sub b {
+      color: var(--accent);
+      font-size: 1.05rem;
+      font-variant-numeric: tabular-nums;
+    }
+    .hero-cta {
+      margin-block-start: 6px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .hero > .hero-close {
+      position: absolute;
+      inset-block-start: 10px;
+      inset-inline-end: 10px;
+      background: transparent;
+      border-color: transparent;
+      color: var(--ink-3);
+      z-index: 2;
+    }
+
+    .mascot {
+      position: relative;
+      inline-size: 86px;
+      block-size: 100px;
+      flex-shrink: 0;
+      cursor: pointer;
+      appearance: none;
+      border: none;
+      background: transparent;
+      padding: 0;
+    }
+    .mascot svg { inline-size: 100%; block-size: 100%; overflow: visible; }
+    .mascot-body { transform-origin: 50% 92%; animation: bob 3.6s ease-in-out infinite; }
+    .mascot.is-poked .mascot-body { animation: poke 520ms var(--spring-fast-spatial) both; }
+    .mascot .eyes { transform-box: fill-box; transform-origin: center; animation: blink 4.6s infinite; }
+    .mascot .ring {
+      fill: none; stroke: var(--accent); stroke-width: 1.6;
+      transform-box: fill-box; transform-origin: center; opacity: 0;
+      animation: ring 3.2s ease-out infinite;
+    }
+    .mascot .ring.r2 { animation-delay: 1.05s; }
+    .mascot .ring.r3 { animation-delay: 2.1s; }
+
+    /* Navigation tabs (spring pill) */
+    .tab-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 6px;
+      background: var(--surface-1);
+      border: 1px solid var(--hairline);
+      border-radius: 18px;
+      box-shadow: var(--shadow-diffuse);
+    }
+
+    .tab-btn {
+      flex: 1 1 auto;
+      min-block-size: 42px;
+      padding: 0 14px;
+      border: none;
+      border-radius: 12px;
+      background: transparent;
+      color: var(--ink-2);
+      font-size: 0.88rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+    }
+    .tab-btn[aria-selected="true"] {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    /* Shared controls & ripple surface */
+    .btn-primary, .btn-secondary, .btn-danger, .btn-ok, .chip-btn, .seg-btn, .tab-btn, .icon-btn {
+      position: relative;
+      overflow: hidden;
+      appearance: none;
+      font-family: inherit;
+      cursor: pointer;
+      transition: transform var(--spring-fast-spatial-ms) var(--spring-fast-spatial),
+                  background-color var(--spring-fast-effects-ms) var(--spring-fast-effects),
+                  color var(--spring-fast-effects-ms) var(--spring-fast-effects),
+                  border-color var(--spring-fast-effects-ms) var(--spring-fast-effects);
+    }
+
+    .btn-primary {
+      border: none;
+      background: var(--accent);
+      color: var(--accent-ink);
+      min-block-size: 42px;
+      padding: 0 16px;
+      border-radius: var(--radius-pill);
+      font-size: 0.86rem;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .btn-secondary {
+      border: 1px solid var(--hairline-strong);
+      background: var(--surface-0);
+      color: var(--ink-1);
+      min-block-size: 42px;
+      padding: 0 14px;
+      border-radius: var(--radius-pill);
+      font-size: 0.84rem;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .btn-ok {
+      border: 1px solid color-mix(in oklab, var(--ok-ink) 32%, transparent);
+      background: var(--ok-bg);
+      color: var(--ok-ink);
+      min-block-size: 40px;
+      padding: 0 14px;
+      border-radius: var(--radius-pill);
+      font-size: 0.84rem;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .btn-danger {
+      border: 1px solid color-mix(in oklab, var(--err-ink) 32%, transparent);
+      background: var(--err-bg);
+      color: var(--err-ink);
+      min-block-size: 40px;
+      padding: 0 14px;
+      border-radius: var(--radius-pill);
+      font-size: 0.84rem;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .icon-btn {
+      border: 1px solid var(--hairline);
+      background: var(--surface-1);
+      color: var(--ink-1);
+      min-inline-size: 42px;
+      min-block-size: 42px;
+      border-radius: 12px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .chip-btn {
+      border: 1px solid var(--hairline);
+      background: var(--surface-0);
+      color: var(--ink-2);
+      min-block-size: 36px;
+      padding: 0 12px;
+      border-radius: var(--radius-pill);
+      font-size: 0.80rem;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .chip-btn[aria-pressed="true"] {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: color-mix(in oklab, var(--accent) 34%, transparent);
+    }
+
+    .btn-primary:active, .btn-secondary:active, .btn-ok:active, .btn-danger:active, .chip-btn:active, .tab-btn:active, .icon-btn:active {
+      transform: scale(0.96);
+    }
+    .btn-primary:disabled, .btn-secondary:disabled, .btn-ok:disabled, .btn-danger:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+
+    .ripple {
+      position: absolute;
+      border-radius: 50%;
+      background: currentColor;
+      pointer-events: none;
+      animation: ripple 560ms var(--spring-effects) both;
+    }
+
+    /* Badges & typography */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      line-height: 1.45;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .badge-accent { background: var(--accent-soft); color: var(--accent); }
+    .badge-ok { background: var(--ok-bg); color: var(--ok-ink); }
+    .badge-warn { background: var(--warn-bg); color: var(--warn-ink); }
+    .badge-err { background: var(--err-bg); color: var(--err-ink); }
+    .badge-neutral { background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--hairline); }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.86em;
+      background: var(--surface-2);
+      color: var(--ink-1);
+      padding: 1px 6px;
+      border-radius: 6px;
+      overflow-wrap: anywhere;
+    }
+
+    .text-input {
+      width: 100%;
+      min-block-size: 42px;
+      padding: 9px 12px;
+      border-radius: 12px;
+      border: 1px solid var(--hairline-strong);
+      background: var(--surface-0);
+      color: var(--ink-1);
+      font-size: 16px;
+      font-family: inherit;
+    }
+    .text-input:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 16%, transparent);
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .section-head h3 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 800;
+      letter-spacing: -0.01em;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+
+    .batch-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 14px;
+      background: var(--accent-soft);
+      border: 1px solid color-mix(in oklab, var(--accent) 26%, transparent);
+      margin-bottom: 12px;
+    }
+    .batch-bar[hidden] { display: none; }
+
+    /* SSR Pending Cards harmonization + M3E elevation */
+    #ssr-pending-mount {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    #ssr-pending-mount > p {
+      margin: 0;
+      padding: 26px 16px;
+      text-align: center;
+      color: var(--ink-3);
+      background: var(--surface-1);
+      border: 1px dashed var(--hairline-strong);
+      border-radius: var(--radius-card);
+    }
+
+    #ssr-pending-mount > div {
+      background: var(--surface-1) !important;
+      border: 1px solid var(--hairline) !important;
+      border-radius: var(--radius-card) !important;
+      box-shadow: var(--shadow-diffuse);
+      padding: 14px 16px !important;
+      margin: 0 !important;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color var(--spring-fast-effects-ms) var(--spring-fast-effects);
+    }
+
+    #ssr-pending-mount > div:hover {
+      border-color: var(--hairline-strong) !important;
+    }
+
+    /* Dark/Light safe colors for ui.py inline badge colors & pre/hash blocks */
+    #ssr-pending-mount [style*="color:#1b6e2d"] {
+      color: var(--ok-ink) !important;
+      background: var(--ok-bg);
+      padding: 5px 10px;
+      border-radius: 10px;
+      display: inline-block;
+      align-self: flex-start;
+    }
+    #ssr-pending-mount [style*="color:#8a5300"] {
+      color: var(--warn-ink) !important;
+      background: var(--warn-bg);
+      padding: 5px 10px;
+      border-radius: 10px;
+      display: inline-block;
+      align-self: flex-start;
+    }
+    #ssr-pending-mount [style*="color:#b00"] {
+      color: var(--err-ink) !important;
+      background: var(--err-bg);
+      padding: 5px 10px;
+      border-radius: 10px;
+      display: inline-block;
+      align-self: flex-start;
+    }
+    #ssr-pending-mount [style*="color:#555"] {
+      color: var(--ink-2) !important;
+      line-height: 1.55;
+    }
+    #ssr-pending-mount [style*="color:#888"] {
+      color: var(--ink-3) !important;
+    }
+    #ssr-pending-mount pre {
+      background: var(--surface-2) !important;
+      color: var(--ink-1) !important;
+      border: 1px solid var(--hairline) !important;
+      border-radius: 12px;
+      padding: 10px 12px !important;
+      margin: 4px 0 0;
+      font-size: 0.80rem;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+    }
+    #ssr-pending-mount details > summary {
+      font-size: 0.82rem !important;
+      font-weight: 600;
+      color: var(--accent);
+      padding: 4px 0;
+      user-select: none;
+    }
+
+    .card-top-tools {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--hairline);
+    }
+    .card-pick-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.80rem;
+      font-weight: 600;
+      color: var(--ink-2);
+      cursor: pointer;
+    }
+    .card-pick-label input {
+      inline-size: 18px;
+      block-size: 18px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    /* SSR approve form styling */
+    #ssr-pending-mount form[action="/approve"] {
+      margin-top: 4px;
+      padding-top: 10px;
+      border-top: 1px solid var(--hairline);
+      display: flex !important;
+      flex-wrap: wrap;
+      gap: 8px !important;
+      align-items: center;
+    }
+    #ssr-pending-mount form[action="/approve"] input[name="deny_reason"] {
+      min-block-size: 40px;
+      padding: 8px 12px !important;
+      border-radius: 12px;
+      border: 1px solid var(--hairline-strong);
+      background: var(--surface-0);
+      color: var(--ink-1);
+      font-size: 16px;
+      flex: 1 1 180px !important;
+    }
+    #ssr-pending-mount form[action="/approve"] button[value="single"] {
+      border: none;
+      background: var(--accent);
+      color: var(--accent-ink);
+      min-block-size: 40px;
+      padding: 0 14px !important;
+      border-radius: 999px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    #ssr-pending-mount form[action="/approve"] button[value="delegate_30m"] {
+      border: 1px solid color-mix(in oklab, var(--ai-ink) 35%, transparent);
+      background: var(--ai-bg);
+      color: var(--ai-ink);
+      min-block-size: 40px;
+      padding: 0 14px !important;
+      border-radius: 999px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    #ssr-pending-mount form[action="/approve"] button[value="deny"] {
+      border: 1px solid color-mix(in oklab, var(--err-ink) 35%, transparent);
+      background: var(--err-bg);
+      color: var(--err-ink) !important;
+      min-block-size: 40px;
+      padding: 0 14px !important;
+      border-radius: 999px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    /* Delegations list */
+    .deleg-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .deleg-list > li {
+      background: var(--surface-2);
+      border: 1px solid var(--hairline);
+      border-radius: 14px;
+      padding: 10px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.88rem;
+    }
+    .deleg-list button[type="submit"], .deleg-list .btn-revoke-json {
+      border: 1px solid color-mix(in oklab, var(--err-ink) 30%, transparent);
+      background: var(--err-bg);
+      color: var(--err-ink);
+      min-block-size: 34px;
+      padding: 0 12px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    /* Admin keychains section + SSR row overrides */
+    .kc-section { display: flex; flex-direction: column; gap: 14px; }
+    .kc-banner [style*="background:#eef7ee"] {
+      background: var(--ok-bg) !important;
+      color: var(--ok-ink) !important;
+      border: 1px solid color-mix(in oklab, var(--ok-ink) 30%, transparent) !important;
+      border-radius: 14px !important;
+      padding: 12px 14px !important;
+      margin: 0 !important;
+      font-size: 0.84rem;
+      overflow-wrap: anywhere;
+    }
+    .kc-form {
+      border: 1px solid var(--hairline) !important;
+      border-radius: 16px !important;
+      padding: 14px !important;
+      margin: 0 !important;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .kc-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+    @media (min-width: 680px) {
+      .kc-grid { grid-template-columns: 1fr 1.6fr; align-items: start; }
+    }
+    .field-group { display: flex; flex-direction: column; gap: 6px; }
+    .field-label { font-size: 0.82rem; font-weight: 600; color: var(--ink-2); }
+    .kc-textarea { resize: vertical; min-block-size: 76px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .kc-check { display: flex; align-items: center; gap: 8px; font-size: 0.84rem; color: var(--ink-2); cursor: pointer; }
+    .kc-check input { inline-size: 18px; block-size: 18px; accent-color: var(--accent); }
+
+    .kc-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .kc-list > li {
+      background: var(--surface-2);
+      border: 1px solid var(--hairline);
+      border-radius: 16px;
+      padding: 12px 14px;
+      margin: 0 !important;
+      line-height: 1.6;
+      overflow-wrap: anywhere;
+    }
+    .kc-list > li form[action="/keychain/unbind"] {
+      display: inline-flex !important;
+      align-items: center;
+      gap: 4px;
+      background: var(--surface-0);
+      border: 1px solid var(--hairline);
+      border-radius: 999px;
+      padding: 2px 4px 2px 8px;
+      margin: 2px 4px 2px 0 !important;
+    }
+    .kc-list > li form[action="/keychain/unbind"] code {
+      background: transparent !important;
+      padding: 0 !important;
+    }
+    .kc-list > li form[action="/keychain/unbind"] button {
+      border: none;
+      background: var(--surface-2);
+      color: var(--ink-2);
+      border-radius: 999px;
+      min-inline-size: 24px;
+      min-block-size: 24px;
+      font-size: 13px !important;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .kc-list > li form[action="/keychain/unbind"] button:hover {
+      background: var(--err-bg);
+      color: var(--err-ink);
+    }
+    .kc-list > li [style*="background:#f3f3f3"] {
+      background: var(--surface-0) !important;
+      color: var(--ink-1) !important;
+      border: 1px solid var(--hairline);
+      padding: 3px 8px !important;
+      border-radius: 8px !important;
+    }
+    .kc-list > li button[data-copy] {
+      border: 1px solid color-mix(in oklab, var(--accent) 32%, transparent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-radius: 999px;
+      padding: 4px 10px !important;
+      font-size: 0.76rem !important;
+      font-weight: 700;
+    }
+    .kc-list > li form[action="/keychain"] button[type="submit"] {
+      border: 1px solid var(--hairline-strong);
+      background: var(--surface-0);
+      color: var(--ink-1);
+      border-radius: 999px;
+      padding: 4px 10px !important;
+      font-size: 0.76rem !important;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .kc-list > li [style*="color:#777"],
+    .kc-list > li [style*="color:#888"] {
+      color: var(--ink-3) !important;
+    }
+
+    /* History list */
+    .history-grid { display: flex; flex-direction: column; gap: 10px; }
+    .hist-card {
+      background: var(--surface-1);
+      border: 1px solid var(--hairline);
+      border-radius: var(--radius-card);
+      box-shadow: var(--shadow-diffuse);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    /* FX + Toast */
+    .fx-host { position: fixed; inset: 0; pointer-events: none; z-index: 60; overflow: hidden; }
+    .drop {
+      position: absolute;
+      inline-size: var(--s); block-size: var(--s);
+      inset-inline-start: var(--cx); inset-block-start: var(--cy);
+      border-radius: 50% 50% 50% 0;
+      background: var(--c);
+      animation: burst-move 820ms cubic-bezier(0.15, 0.85, 0.3, 1) both, burst-fade 820ms linear both;
+    }
+    .toast-host {
+      position: fixed;
+      inset-inline-start: 50%;
+      inset-block-end: calc(20px + env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      inline-size: min(92vw, 440px);
+      z-index: 55;
+      display: flex; flex-direction: column; gap: 8px;
+      pointer-events: none;
+    }
+    .toast {
+      background: var(--ink-1);
+      color: var(--surface-0);
+      border-radius: 16px;
+      padding: 12px 16px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      line-height: 1.45;
+      box-shadow: 0 10px 28px -8px oklch(0.1 0.02 var(--hue) / 0.45);
+      animation: toast-in var(--spring-spatial-ms) var(--spring-spatial) both, fade-in var(--spring-effects-ms) var(--spring-effects) both;
+    }
+    .toast.out { animation: toast-out 200ms ease-in both; }
+
+    /* Native Dialog */
+    dialog.m3-dialog {
+      border: 1px solid var(--hairline-strong);
+      border-radius: 20px;
+      background: var(--surface-1);
+      color: var(--ink-1);
+      padding: 18px;
+      width: min(92vw, 400px);
+      box-shadow: 0 20px 48px -12px oklch(0.1 0.02 var(--hue) / 0.35);
+    }
+    dialog.m3-dialog[open] {
+      animation: dlg-in var(--spring-spatial-ms) var(--spring-spatial) both, fade-in var(--spring-effects-ms) var(--spring-effects) both;
+    }
+    dialog.m3-dialog::backdrop {
+      background: oklch(0.12 0.02 var(--hue) / 0.45);
+      backdrop-filter: blur(4px);
+    }
+
+    .segmented {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      padding: 3px;
+      background: var(--surface-2);
+      border-radius: 12px;
+      border: 1px solid var(--hairline);
+      gap: 3px;
+    }
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--ink-2);
+      min-block-size: 40px;
+      border-radius: 9px;
+      font-size: 0.84rem;
+      font-weight: 600;
+    }
+    .seg-btn[aria-selected="true"] {
+      background: var(--surface-0);
+      color: var(--ink-1);
+      box-shadow: 0 1px 3px color-mix(in oklab, var(--ink-1) 10%, transparent);
+    }
+
+    .panel[hidden] { display: none; }
+
+    :is(button, input, textarea, summary):focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    @media (pointer: coarse) {
+      .chip-btn, .tab-btn { min-block-size: 44px; }
+      #ssr-pending-mount form[action="/approve"] button { min-block-size: 44px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-bar">
+      <div class="brand-block">
+        <h2 class="brand-title">
+          <svg class="brand-drop" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 2.5C12 2.5 5.5 10.2 5.5 14.8C5.5 18.4 8.4 21.3 12 21.3C15.6 21.3 18.5 18.4 18.5 14.8C18.5 10.2 12 2.5 12 2.5Z" fill="var(--accent)"/>
+            <path d="M9.4 14.5C9.6 16.3 10.8 17.5 12.5 17.8" stroke="var(--accent-ink)" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span>Einfacht Isolated Approver v2</span>
+        </h2>
+        <div class="identity-bar">
+          <span>Approver: <b id="approver-name"><!--APPROVER_USER--></b></span>
+          <span>·</span>
+          <span>Repos: <code id="allowed-repos-code"><!--ALLOWED_REPOS--></code></span>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <button type="button" class="icon-btn" id="btn-refresh-all" aria-label="Refresh data" title="Sync from JSON API">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <path d="M21 3v6h-6"/>
+          </svg>
+        </button>
+        <button type="button" class="icon-btn" id="btn-open-theme" aria-label="Appearance settings" aria-expanded="false" title="Hue / Theme / Font size">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
+        <form method="post" action="/logout" style="margin:0;">
+          <button type="submit" class="btn-secondary" style="min-block-size:42px;">Sign out</button>
+        </form>
+      </div>
+    </header>
+
+    <main class="main-stage" id="main-stage">
+      <!-- Welcome Hero -->
+      <section class="hero anim-stagger" id="welcome-hero" aria-label="Overview">
+        <div class="hero-blob hero-blob-a" aria-hidden="true"></div>
+        <div class="hero-blob hero-blob-b" aria-hidden="true"></div>
+        <div aria-hidden="true">
+          <span class="bubble" style="--x:12%;--d:7px;--delay:0s"></span>
+          <span class="bubble" style="--x:38%;--d:5px;--delay:1.8s"></span>
+          <span class="bubble" style="--x:64%;--d:8px;--delay:3.1s"></span>
+          <span class="bubble" style="--x:84%;--d:6px;--delay:4.3s"></span>
+        </div>
+        <button type="button" class="icon-btn hero-close" id="btn-hero-close" aria-label="Dismiss welcome card">✕</button>
+        <div class="hero-body">
+          <div class="hero-text">
+            <div class="hero-greet" id="hero-greet">Welcome back</div>
+            <div class="hero-sub">
+              You have <b id="hero-pending-num" data-countup="0"><!--PENDING_COUNT--></b> pending request(s) and
+              <b id="hero-deleg-num" data-countup="0"><!--DELEGATIONS_COUNT--></b> active delegation(s).
+            </div>
+            <div class="hero-cta">
+              <button type="button" class="btn-primary" data-jump-tab="pending">Review Queue</button>
+              <button type="button" class="btn-secondary" data-jump-tab="history">Inspect History</button>
+            </div>
+          </div>
+          <button type="button" class="mascot" id="btn-mascot" aria-label="Guardian drop mascot">
+            <svg viewBox="0 0 96 110" aria-hidden="true">
+              <ellipse class="ring r1" cx="48" cy="99" rx="14" ry="4"/>
+              <ellipse class="ring r2" cx="48" cy="99" rx="14" ry="4"/>
+              <ellipse class="ring r3" cx="48" cy="99" rx="14" ry="4"/>
+              <ellipse cx="48" cy="99" rx="20" ry="4.5" fill="var(--ink-1)" opacity="0.07"/>
+              <g class="mascot-body">
+                <path d="M48 8C48 8 18 44 18 66C18 83 31 95 48 95C65 95 78 83 78 66C78 44 48 8 48 8Z" fill="var(--accent)"/>
+                <path d="M31 60C32 71 38 78 46 80" stroke="var(--accent-ink)" stroke-opacity="0.5" stroke-width="5" stroke-linecap="round" fill="none"/>
+                <g class="eyes">
+                  <ellipse cx="39" cy="63" rx="4.2" ry="5.6" fill="var(--accent-ink)"/>
+                  <ellipse cx="59" cy="63" rx="4.2" ry="5.6" fill="var(--accent-ink)"/>
+                </g>
+                <path d="M43 74Q49 80 55 74" stroke="var(--accent-ink)" stroke-width="2.6" stroke-linecap="round" fill="none"/>
+                <circle cx="30" cy="73" r="4" fill="var(--accent-ink)" opacity="0.2"/>
+                <circle cx="68" cy="73" r="4" fill="var(--accent-ink)" opacity="0.2"/>
+              </g>
+            </svg>
+          </button>
+        </div>
+      </section>
+
+      <!-- M3E Workspace Tabs -->
+      <nav class="tab-bar anim-stagger" id="workspace-tabs" aria-label="Workspace Sections">
+        <button type="button" class="tab-btn" data-tab="pending" aria-selected="true">
+          <span>Pending</span>
+          <span class="badge badge-accent" id="tab-pending-count"><!--PENDING_COUNT--></span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="history" aria-selected="false">
+          <span>History</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="delegations" aria-selected="false">
+          <span>Delegations</span>
+          <span class="badge badge-neutral" id="tab-deleg-count"><!--DELEGATIONS_COUNT--></span>
+        </button>
+      </nav>
+
+      <!-- Panel 1: Pending Queue -->
+      <section class="panel anim-stagger" id="panel-pending" aria-label="Pending Queue">
+        <div class="m3-card" style="margin-bottom: 12px;">
+          <div class="section-head">
+            <h3>Pending Requests (<span id="pending-count-text"><!--PENDING_COUNT--></span>)</h3>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="chip-btn" id="btn-toggle-select-all">Select Visible</button>
+              <button type="button" class="chip-btn" id="btn-sync-pending">Sync /api/pending</button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <input type="search" id="pending-search" class="text-input" placeholder="Filter by repo, path, action, agent, or SHA..." style="flex:1 1 220px;">
+            <button type="button" class="chip-btn" data-integrity="all" aria-pressed="true">All</button>
+            <button type="button" class="chip-btn" data-integrity="verified" aria-pressed="false">Verified</button>
+            <button type="button" class="chip-btn" data-integrity="unverified" aria-pressed="false">Needs Check</button>
+          </div>
+
+          <div class="batch-bar" id="batch-bar" hidden>
+            <span style="font-size:0.84rem;font-weight:700;color:var(--accent);">
+              <span id="batch-count">0</span> selected
+            </span>
+            <input type="text" id="batch-deny-reason" class="text-input" placeholder="Optional deny reason for batch deny" style="flex:1 1 180px;min-block-size:38px;">
+            <button type="button" class="btn-ok" id="btn-batch-approve">Approve Selected</button>
+            <button type="button" class="btn-danger" id="btn-batch-deny">Deny Selected</button>
+            <button type="button" class="chip-btn" id="btn-batch-clear">Clear</button>
+          </div>
+        </div>
+
+        <div id="ssr-pending-mount"><!--PENDING_CARDS--></div>
+      </section>
+
+      <!-- Panel 2: History & Audit (/api/requests?status=...) -->
+      <section class="panel anim-stagger" id="panel-history" aria-label="Request History" hidden>
+        <div class="m3-card" style="margin-bottom: 12px;">
+          <div class="section-head">
+            <h3>Requests &amp; Audit History</h3>
+            <button type="button" class="chip-btn" id="btn-reload-history">Reload</button>
+          </div>
+          <div class="toolbar">
+            <input type="search" id="history-search" class="text-input" placeholder="Search id, repo, action, path, decider..." style="flex:1 1 220px;">
+            <button type="button" class="chip-btn" data-hstatus="" aria-pressed="true">All</button>
+            <button type="button" class="chip-btn" data-hstatus="approved" aria-pressed="false">Approved</button>
+            <button type="button" class="chip-btn" data-hstatus="approved_delegated" aria-pressed="false">Delegated</button>
+            <button type="button" class="chip-btn" data-hstatus="denied" aria-pressed="false">Denied</button>
+            <button type="button" class="chip-btn" data-hstatus="withdrawn" aria-pressed="false">Withdrawn</button>
+            <button type="button" class="chip-btn" data-hstatus="expired" aria-pressed="false">Expired</button>
+          </div>
+          <div id="history-meta" style="font-size:0.78rem;color:var(--ink-3);font-variant-numeric:tabular-nums;"></div>
+        </div>
+        <div class="history-grid" id="history-mount"></div>
+      </section>
+
+      <!-- Panel 3: Active Delegations -->
+      <section class="panel anim-stagger" id="panel-delegations" aria-label="Active Delegations" hidden>
+        <div class="m3-card">
+          <div class="section-head">
+            <h3>Active Delegations (<span id="deleg-count-text"><!--DELEGATIONS_COUNT--></span>)</h3>
+            <button type="button" class="chip-btn" id="btn-sync-delegs">Sync /api/delegations</button>
+          </div>
+          <ul class="deleg-list" id="delegations-list"><!--DELEGATIONS_LIST--></ul>
+        </div>
+      </section>
+
+      <!-- Admin-only mount (injected by backend solely for wildcard owner) -->
+      <div class="panel anim-stagger" id="keychains-mount" hidden><!--KEYCHAINS_SECTION--></div>
+    </main>
+  </div>
+
+  <!-- Appearance Dialog -->
+  <dialog class="m3-dialog" id="theme-dialog">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <strong style="font-size:1rem;">Appearance &amp; Scale</strong>
+      <button type="button" class="icon-btn" id="btn-close-theme" aria-label="Close">✕</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:14px;">
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        <label class="field-label" style="display:flex;justify-content:space-between;" for="hue-slider">
+          <span>Accent Hue</span>
+          <span id="hue-val" style="font-variant-numeric:tabular-nums;">248°</span>
+        </label>
+        <input type="range" id="hue-slider" min="0" max="360" value="248" style="width:100%;accent-color:var(--accent);">
+        <div style="height:8px;border-radius:999px;background:linear-gradient(90deg,oklch(0.65 0.16 0),oklch(0.65 0.16 60),oklch(0.65 0.16 120),oklch(0.65 0.16 180),oklch(0.65 0.16 240),oklch(0.65 0.16 300),oklch(0.65 0.16 360));"></div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        <span class="field-label">Theme</span>
+        <div class="segmented" role="tablist">
+          <button type="button" class="seg-btn" id="mode-light" aria-selected="true">Light</button>
+          <button type="button" class="seg-btn" id="mode-dark" aria-selected="false">Dark</button>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        <label class="field-label" style="display:flex;justify-content:space-between;" for="font-slider">
+          <span>Font Size</span>
+          <span id="font-val" style="font-variant-numeric:tabular-nums;">16px</span>
+        </label>
+        <input type="range" id="font-slider" min="14" max="20" step="1" value="16" style="width:100%;accent-color:var(--accent);">
+      </div>
+
+      <button type="button" class="btn-secondary" id="btn-restore-hero">Show Welcome Banner</button>
+    </div>
+  </dialog>
+
+  <div class="fx-host" id="fx-host" aria-hidden="true"></div>
+  <div class="toast-host" id="toast-host" aria-live="polite"></div>
+
+  <script id="ef-boot" type="application/json"><!--BOOT_JSON--></script>
+  <script>
+    if ('scrollRestoration' in history) {
+      history.scrollRestoration = 'manual';
+    }
+
+    var PREF_KEY = 'ef-approver:prefs:v1';
+    var prefs = { hue: 248, dark: false, font: 16, heroDismissed: false };
+    try { Object.assign(prefs, JSON.parse(localStorage.getItem(PREF_KEY) || '{}')); } catch (_) {}
+
+    var uiState = {
+      activeTab: 'pending',
+      integrity: 'all',
+      pendingFilter: '',
+      historyStatus: '',
+      historyFilter: '',
+      historyLoaded: false,
+      historyItems: [],
+      selectedIds: new Set()
+    };
+
+    function efCopy(btn) {
+      var t = btn.getAttribute('data-copy') || '';
+      var done = function () {
+        var o = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(function () { btn.textContent = o; }, 1200);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(t).then(done).catch(function () { efFallbackCopy(t, done); });
+      } else {
+        efFallbackCopy(t, done);
+      }
+    }
+
+    function efFallbackCopy(t, done) {
+      var ta = document.createElement('textarea');
+      ta.value = t;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta);
+      done();
+    }
+
+    function readBoot() {
+      var el = document.getElementById('ef-boot');
+      if (!el) return { approver: '', allowed_repos: [], is_admin: false, non_delegable_actions: [] };
+      try { return JSON.parse(el.textContent || '{}'); } catch (_) { return { approver: '', allowed_repos: [], is_admin: false, non_delegable_actions: [] }; }
+    }
+
+    function reducedMotion() {
+      return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    }
+
+    function showToast(msg) {
+      var host = document.getElementById('toast-host');
+      if (!host) return;
+      while (host.children.length >= 2) host.firstElementChild.remove();
+      var el = document.createElement('div');
+      el.className = 'toast';
+      el.setAttribute('role', 'status');
+      el.textContent = msg;
+      host.appendChild(el);
+      setTimeout(function () {
+        el.classList.add('out');
+        setTimeout(function () { el.remove(); }, reducedMotion() ? 0 : 220);
+      }, 2800);
+    }
+
+    function celebrate(anchor, count) {
+      if (reducedMotion()) return;
+      var host = document.getElementById('fx-host');
+      if (!host) return;
+      var n = count || 14;
+      var r = anchor ? anchor.getBoundingClientRect() : { left: window.innerWidth / 2, top: window.innerHeight * 0.35, width: 0, height: 0 };
+      var cx = r.left + r.width / 2;
+      var cy = r.top + r.height / 2;
+      var colors = ['var(--accent)', 'var(--ai-ink)', 'var(--ok-ink)'];
+      for (var i = 0; i < n; i++) {
+        var a = (i / n) * Math.PI * 2 + Math.random() * 0.4;
+        var dist = 48 + Math.random() * 72;
+        var d = document.createElement('span');
+        d.className = 'drop';
+        d.style.cssText = '--cx:' + cx + 'px;--cy:' + cy + 'px;--s:' + (6 + Math.random() * 6) + 'px;--c:' + colors[i % 3] + ';--dx:' + (Math.cos(a) * dist) + 'px;--dy:' + (Math.sin(a) * dist) + 'px;--r0:' + (-45 + Math.random() * 60) + 'deg;--r1:' + (-45 + Math.random() * 360) + 'deg;';
+        d.addEventListener('animationend', function (ev) { if (ev.animationName === 'burst-fade') ev.target.remove(); });
+        host.appendChild(d);
+      }
+    }
+
+    function countUp(el, target) {
+      var num = Number(target) || 0;
+      if (reducedMotion() || num <= 0) { el.textContent = String(num); return; }
+      var t0 = performance.now();
+      function step(now) {
+        var p = Math.min(1, (now - t0) / 560);
+        el.textContent = String(Math.round(num * (1 - Math.pow(1 - p, 3))));
+        if (p < 1) requestAnimationFrame(step);
+      }
+      el.textContent = '0';
+      requestAnimationFrame(step);
+    }
+
+    var enterTimer = 0;
+    function playEnter() {
+      var stage = document.getElementById('main-stage');
+      if (!stage) return;
+      var kids = stage.querySelectorAll('.anim-stagger');
+      for (var i = 0; i < kids.length; i++) kids[i].style.setProperty('--i', Math.min(i, 6));
+      stage.classList.remove('is-entering');
+      void stage.offsetWidth;
+      stage.classList.add('is-entering');
+      clearTimeout(enterTimer);
+      enterTimer = setTimeout(function () { stage.classList.remove('is-entering'); }, 950);
+    }
+
+    function applyPrefs() {
+      var root = document.documentElement;
+      root.style.setProperty('--hue', prefs.hue);
+      root.style.setProperty('--base-font-size', prefs.font + 'px');
+      if (prefs.dark) root.setAttribute('data-theme', 'dark'); else root.removeAttribute('data-theme');
+      var hs = document.getElementById('hue-slider');
+      var hv = document.getElementById('hue-val');
+      var fs = document.getElementById('font-slider');
+      var fv = document.getElementById('font-val');
+      var ml = document.getElementById('mode-light');
+      var md = document.getElementById('mode-dark');
+      if (hs) hs.value = prefs.hue;
+      if (hv) hv.textContent = prefs.hue + '°';
+      if (fs) fs.value = prefs.font;
+      if (fv) fv.textContent = prefs.font + 'px';
+      if (ml) ml.setAttribute('aria-selected', String(!prefs.dark));
+      if (md) md.setAttribute('aria-selected', String(!!prefs.dark));
+      var hero = document.getElementById('welcome-hero');
+      if (hero) hero.hidden = !!prefs.heroDismissed;
+      try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch (_) {}
+    }
+
+    function greetingWord() {
+      var h = new Date().getHours();
+      if (h < 5) return 'Working late';
+      if (h < 12) return 'Good morning';
+      if (h < 18) return 'Good afternoon';
+      return 'Good evening';
+    }
+
+    function syncCounts(pendingCount, delegCount) {
+      ['pending-count-text', 'tab-pending-count', 'hero-pending-num'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) el.textContent = String(pendingCount);
+      });
+      ['deleg-count-text', 'tab-deleg-count', 'hero-deleg-num'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) el.textContent = String(delegCount);
+      });
+    }
+
+    function setTab(tab) {
+      var kcMount = document.getElementById('keychains-mount');
+      var hasAdmin = kcMount && kcMount.querySelector('#kc-section');
+      if (tab === 'admin' && !hasAdmin) tab = 'pending';
+      uiState.activeTab = tab;
+
+      document.querySelectorAll('#workspace-tabs .tab-btn').forEach(function (btn) {
+        btn.setAttribute('aria-selected', String(btn.getAttribute('data-tab') === tab));
+      });
+
+      var panels = {
+        pending: document.getElementById('panel-pending'),
+        history: document.getElementById('panel-history'),
+        delegations: document.getElementById('panel-delegations'),
+        admin: kcMount
+      };
+      Object.keys(panels).forEach(function (k) {
+        if (panels[k]) panels[k].hidden = (k !== tab);
+      });
+
+      if (tab === 'history' && !uiState.historyLoaded) {
+        loadHistory();
+      }
+    }
+
+    function makeEl(tag, cls, text) {
+      var el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text !== undefined && text !== null) el.textContent = String(text);
+      return el;
+    }
+
+    function updateBatchBar() {
+      var bar = document.getElementById('batch-bar');
+      var cnt = document.getElementById('batch-count');
+      if (!bar || !cnt) return;
+      var n = uiState.selectedIds.size;
+      cnt.textContent = String(n);
+      bar.hidden = n === 0;
+    }
+
+    function countActiveDelegations() {
+      return document.querySelectorAll('#delegations-list > li form[action="/revoke"], #delegations-list .btn-revoke-json').length;
+    }
+
+    function filterPendingDom() {
+      var mount = document.getElementById('ssr-pending-mount');
+      if (!mount) return;
+      var q = (uiState.pendingFilter || '').trim().toLowerCase();
+      var cards = mount.children;
+      for (var i = 0; i < cards.length; i++) {
+        var card = cards[i];
+        if (card.tagName !== 'DIV') continue;
+        var kind = card.getAttribute('data-integrity') || 'unverified';
+        var isVerified = kind === 'verified';
+        var txt = q ? (card.textContent || '').toLowerCase() : '';
+        var okInt = uiState.integrity === 'all' || (uiState.integrity === 'verified' ? isVerified : !isVerified);
+        var okQ = !q || txt.indexOf(q) !== -1;
+        card.hidden = !(okInt && okQ);
+      }
+    }
+
+    function enhancePendingCards() {
+      var mount = document.getElementById('ssr-pending-mount');
+      if (!mount) return;
+      var cards = mount.children;
+      var validIds = new Set();
+      for (var i = 0; i < cards.length; i++) {
+        var card = cards[i];
+        if (card.tagName !== 'DIV') continue;
+        var reqInput = card.querySelector('form[action="/approve"] input[name="req_id"]');
+        if (!reqInput) continue;
+        var reqId = reqInput.value || '';
+        validIds.add(reqId);
+        if (card.getAttribute('data-enhanced') === '1') continue;
+        card.setAttribute('data-enhanced', '1');
+        card.setAttribute('data-req-id', reqId);
+
+        var tools = makeEl('div', 'card-top-tools');
+        var pickLabel = makeEl('label', 'card-pick-label');
+        var cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.className = 'req-select';
+        cb.value = reqId;
+        cb.checked = uiState.selectedIds.has(reqId);
+        cb.onchange = (function (id, box) {
+          return function () {
+            if (box.checked) uiState.selectedIds.add(id); else uiState.selectedIds.delete(id);
+            updateBatchBar();
+          };
+        })(reqId, cb);
+        pickLabel.appendChild(cb);
+        pickLabel.appendChild(document.createTextNode('Select for batch'));
+        tools.appendChild(pickLabel);
+
+        var rightBtns = makeEl('div');
+        rightBtns.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;';
+        var wdBtn = makeEl('button', 'chip-btn', 'Withdraw');
+        wdBtn.type = 'button';
+        wdBtn.onclick = (function (id, btn) {
+          return function () { withdrawSingle(id, btn); };
+        })(reqId, wdBtn);
+        rightBtns.appendChild(wdBtn);
+        tools.appendChild(rightBtns);
+        card.insertBefore(tools, card.firstChild);
+      }
+      uiState.selectedIds.forEach(function (id) {
+        if (!validIds.has(id)) uiState.selectedIds.delete(id);
+      });
+      updateBatchBar();
+      filterPendingDom();
+    }
+
+    async function apiJson(url, opts) {
+      var res = await fetch(url, Object.assign({ credentials: 'same-origin' }, opts || {}));
+      var data = {};
+      try { data = await res.json(); } catch (_) {}
+      if (!res.ok) {
+        throw new Error(data.detail || data.error || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    function sortJsonKeys(val) {
+      if (Array.isArray(val)) return val.map(sortJsonKeys);
+      if (val && typeof val === 'object') {
+        var out = {};
+        Object.keys(val).sort().forEach(function (k) { out[k] = sortJsonKeys(val[k]); });
+        return out;
+      }
+      return val;
+    }
+
+    async function sha256Hex(str) {
+      var buf = new TextEncoder().encode(str);
+      var digest = await window.crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(digest)).map(function (b) {
+        return b.toString(16).padStart(2, '0');
+      }).join('');
+    }
+
+    async function classifyRequestIntegrity(req) {
+      var tc = String(req.target_content || '');
+      var tsha = String(req.target_sha256 || '');
+      var act = String(req.action || '');
+      var tpath = String(req.target_path || '');
+      if (tc && window.crypto && window.crypto.subtle) {
+        try {
+          var norm = tc.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+          var got = await sha256Hex(norm);
+          if (got === tsha) {
+            return { kind: 'verified', verified: true, color: '#1b6e2d', label: 'CONTENT VERIFIED (sha256 matches target_sha256)' };
+          }
+          if (tpath === 'zreflect/SEAL.json') {
+            var parsed = JSON.parse(tc);
+            if (parsed && typeof parsed === 'object' && parsed.files && typeof parsed.files === 'object' && !Array.isArray(parsed.files) && String(parsed.tree_sha256 || '') === tsha) {
+              var treeSha = await sha256Hex(JSON.stringify(sortJsonKeys(parsed.files)));
+              if (treeSha === tsha) {
+                return { kind: 'verified', verified: true, color: '#1b6e2d', label: 'SEAL TREE DIGEST PRESENT (verify target_content before signing)' };
+              }
+            }
+          }
+        } catch (_) {}
+      }
+      if (act === 'key.rotate' || act === 'suite.switch' || act === 'principles.disable' || tsha === 'DELETED' || tsha === 'off' || tsha === 'on' || tsha === 'NONE') {
+        return { kind: 'symbolic', verified: false, color: '#8a5300', label: 'SYMBOLIC / DIGEST TARGET (no raw file hash binding)' };
+      }
+      if (tc && !(window.crypto && window.crypto.subtle)) {
+        return { kind: 'unverified', verified: false, color: '#8a5300', label: 'UNVERIFIED (WebCrypto unavailable over plain HTTP — inspect hashes carefully)' };
+      }
+      return { kind: 'unverified', verified: false, color: '#b00', label: 'UNVERIFIED SUMMARY (target_content missing, truncated, or hash mismatch — inspect hashes carefully)' };
+    }
+
+    async function renderPendingFromApi(items) {
+      var boot = readBoot();
+      var nonDeleg = new Set(boot.non_delegable_actions || []);
+      var mount = document.getElementById('ssr-pending-mount');
+      if (!mount) return;
+      var metas = items && items.length ? await Promise.all(items.map(classifyRequestIntegrity)) : [];
+      mount.replaceChildren();
+      if (!items || !items.length) {
+        mount.appendChild(makeEl('p', '', 'No pending requests.'));
+        syncCounts(0, countActiveDelegations());
+        updateBatchBar();
+        return;
+      }
+      items.forEach(function (req, idx) {
+        var meta = metas[idx];
+        var card = document.createElement('div');
+        card.setAttribute('data-integrity', meta.kind);
+        card.style.cssText = 'border:1px solid #999;border-radius:8px;padding:12px;margin:12px 0';
+
+        var r1 = document.createElement('div');
+        r1.appendChild(makeEl('b', '', req.display_id || req.id));
+        r1.appendChild(document.createTextNode(' · Action: '));
+        r1.appendChild(makeEl('code', '', req.action || ''));
+        if (req.suite_seq !== null && req.suite_seq !== undefined) {
+          r1.appendChild(document.createTextNode(' · seq: '));
+          r1.appendChild(makeEl('code', '', req.suite_seq));
+        }
+        card.appendChild(r1);
+
+        var r2 = document.createElement('div');
+        r2.appendChild(document.createTextNode('Repo: '));
+        r2.appendChild(makeEl('code', '', req.repo || ''));
+        r2.appendChild(document.createTextNode(' · Agent: '));
+        r2.appendChild(makeEl('code', '', req.agent_id || ''));
+        card.appendChild(r2);
+
+        var r3 = document.createElement('div');
+        r3.appendChild(document.createTextNode('File: '));
+        r3.appendChild(makeEl('code', '', req.target_path || ''));
+        card.appendChild(r3);
+
+        var tc = String(req.target_content || '');
+        var tsha = String(req.target_sha256 || '');
+        var act = String(req.action || '');
+        var badge = document.createElement('div');
+        badge.style.cssText = 'font-size:12px;font-weight:bold;color:' + meta.color + ';margin:4px 0';
+        badge.textContent = meta.label;
+        card.appendChild(badge);
+
+        var hashes = document.createElement('div');
+        hashes.style.cssText = 'font-size:12px;color:#555;word-break:break-all';
+        hashes.appendChild(document.createTextNode('prev: '));
+        hashes.appendChild(makeEl('code', '', req.prev_sha256 || ''));
+        hashes.appendChild(document.createElement('br'));
+        hashes.appendChild(document.createTextNode('target: '));
+        hashes.appendChild(makeEl('code', '', tsha));
+        card.appendChild(hashes);
+
+        if (tc) {
+          var det = document.createElement('details');
+          det.style.margin = '6px 0';
+          var sum = document.createElement('summary');
+          sum.style.cssText = 'cursor:pointer;font-size:12px';
+          sum.textContent = 'Target content (' + tc.length + ' chars' + (meta.verified ? '' : ' — UNVERIFIED') + ')';
+          var pre = document.createElement('pre');
+          pre.textContent = tc;
+          det.appendChild(sum);
+          det.appendChild(pre);
+          card.appendChild(det);
+        }
+
+        var sumLab = document.createElement('div');
+        sumLab.style.cssText = 'font-size:12px;color:#555;margin-top:4px';
+        sumLab.textContent = meta.verified ? 'Diff summary:' : 'Agent-reported summary (UNVERIFIED):';
+        card.appendChild(sumLab);
+        card.appendChild(makeEl('pre', '', req.diff_summary || ''));
+
+        var form = document.createElement('form');
+        form.method = 'post';
+        form.action = '/approve';
+        var hid = document.createElement('input');
+        hid.type = 'hidden';
+        hid.name = 'req_id';
+        hid.value = req.id;
+        form.appendChild(hid);
+
+        var bApp = makeEl('button', '', 'Approve Once');
+        bApp.name = 'mode';
+        bApp.value = 'single';
+        form.appendChild(bApp);
+
+        if (!nonDeleg.has(act)) {
+          var bDel = makeEl('button', '', 'Delegate 30m (' + act + ')');
+          bDel.name = 'mode';
+          bDel.value = 'delegate_30m';
+          form.appendChild(bDel);
+        }
+
+        var denyIn = document.createElement('input');
+        denyIn.type = 'text';
+        denyIn.name = 'deny_reason';
+        denyIn.placeholder = 'Deny reason';
+        form.appendChild(denyIn);
+
+        var bDeny = makeEl('button', '', 'Deny');
+        bDeny.name = 'mode';
+        bDeny.value = 'deny';
+        form.appendChild(bDeny);
+
+        card.appendChild(form);
+        mount.appendChild(card);
+      });
+
+      var pendingCnt = items.length;
+      syncCounts(pendingCnt, countActiveDelegations());
+      enhancePendingCards();
+    }
+
+    async function refreshPending(silent) {
+      try {
+        var data = await apiJson('/api/pending');
+        await renderPendingFromApi(data.pending || data.requests || []);
+        if (!silent) showToast('Pending queue synced (' + (data.pending || []).length + ')');
+      } catch (err) {
+        if (!silent) showToast('Sync failed: ' + err.message);
+      }
+    }
+
+    async function withdrawSingle(reqId, btn) {
+      if (btn) btn.disabled = true;
+      try {
+        await apiJson('/api/withdraw', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ req_id: reqId, reason: 'withdrawn via web UI' })
+        });
+        uiState.selectedIds.delete(reqId);
+        await refreshPending(true);
+        showToast('Request withdrawn');
+      } catch (err) {
+        if (btn) btn.disabled = false;
+        showToast('Withdraw failed: ' + err.message);
+      }
+    }
+
+    async function runBatchDecide(mode) {
+      var ids = Array.from(uiState.selectedIds);
+      if (!ids.length) return;
+      var reasonEl = document.getElementById('batch-deny-reason');
+      var reason = reasonEl ? reasonEl.value.trim() : '';
+      var decisions = ids.map(function (id) {
+        return mode === 'deny'
+          ? { req_id: id, mode: 'deny', deny_reason: reason || 'batch denied via UI' }
+          : { req_id: id, mode: 'single' };
+      });
+      try {
+        var data = await apiJson('/api/decide-batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ decisions: decisions })
+        });
+        uiState.selectedIds.clear();
+        if (reasonEl) reasonEl.value = '';
+        await refreshPending(true);
+        if (uiState.historyLoaded) loadHistory();
+        if (mode !== 'deny') celebrate(document.getElementById('btn-batch-approve'), 14);
+        showToast((mode === 'deny' ? 'Denied ' : 'Approved ') + (data.results ? data.results.length : ids.length) + ' request(s)');
+      } catch (err) {
+        showToast('Batch failed: ' + err.message);
+      }
+    }
+
+    function fmtUnix(ts) {
+      if (!ts) return '—';
+      var d = new Date(Number(ts) * 1000);
+      var p = function (n) { return String(n).padStart(2, '0'); };
+      return d.getFullYear() + '/' + p(d.getMonth() + 1) + '/' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+    }
+
+    function statusBadgeClass(st) {
+      if (st === 'approved' || st === 'approved_delegated') return 'badge-ok';
+      if (st === 'pending') return 'badge-accent';
+      if (st === 'denied') return 'badge-err';
+      return 'badge-warn';
+    }
+
+    function renderHistoryList() {
+      var mount = document.getElementById('history-mount');
+      var meta = document.getElementById('history-meta');
+      if (!mount) return;
+      var q = (uiState.historyFilter || '').trim().toLowerCase();
+      var list = (uiState.historyItems || []).filter(function (req) {
+        if (!q) return true;
+        var bag = [req.id, req.display_id, req.repo, req.action, req.target_path, req.agent_id, req.decided_by, req.status, req.deny_reason].join(' ').toLowerCase();
+        return bag.indexOf(q) !== -1;
+      });
+      if (meta) meta.textContent = 'Showing ' + list.length + ' of ' + (uiState.historyItems || []).length + ' request(s)';
+      mount.replaceChildren();
+      if (!list.length) {
+        var empty = makeEl('div', 'm3-card', 'No requests match this status/filter.');
+        empty.style.cssText = 'text-align:center;color:var(--ink-3);padding:26px 16px;';
+        mount.appendChild(empty);
+        return;
+      }
+      list.forEach(function (req) {
+        var card = makeEl('article', 'hist-card');
+        var top = document.createElement('div');
+        top.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;';
+        var left = document.createElement('div');
+        left.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+        left.appendChild(makeEl('strong', '', req.display_id || req.id));
+        left.appendChild(makeEl('span', 'badge ' + statusBadgeClass(req.status), req.status));
+        left.appendChild(makeEl('code', '', req.action));
+        top.appendChild(left);
+        var ts = makeEl('span', '', 'Created ' + fmtUnix(req.created_at) + (req.decided_at ? ' · Decided ' + fmtUnix(req.decided_at) : ''));
+        ts.style.cssText = 'font-size:0.76rem;color:var(--ink-3);font-variant-numeric:tabular-nums;';
+        top.appendChild(ts);
+        card.appendChild(top);
+
+        var line2 = document.createElement('div');
+        line2.style.cssText = 'font-size:0.84rem;color:var(--ink-2);overflow-wrap:anywhere;';
+        line2.appendChild(document.createTextNode('Repo: '));
+        line2.appendChild(makeEl('code', '', req.repo));
+        line2.appendChild(document.createTextNode(' · File: '));
+        line2.appendChild(makeEl('code', '', req.target_path));
+        if (req.decided_by) {
+          line2.appendChild(document.createTextNode(' · By: '));
+          line2.appendChild(makeEl('code', '', req.decided_by));
+        }
+        card.appendChild(line2);
+
+        if (req.deny_reason) {
+          var dr = makeEl('div', '', 'Reason: ' + req.deny_reason);
+          dr.style.cssText = 'font-size:0.80rem;color:var(--err-ink);';
+          card.appendChild(dr);
+        }
+
+        if (req.receipt) {
+          var det = document.createElement('details');
+          var sum = makeEl('summary', '', 'Signed Receipt (' + ((req.receipt.payload && req.receipt.payload.id) || req.receipt.id || 'view') + ')');
+          sum.style.cssText = 'cursor:pointer;font-size:0.80rem;font-weight:600;color:var(--accent);';
+          var pre = makeEl('pre', '', JSON.stringify(req.receipt, null, 2));
+          pre.style.cssText = 'background:var(--surface-2);border:1px solid var(--hairline);border-radius:12px;padding:10px;overflow:auto;font-size:0.76rem;max-block-size:220px;';
+          det.appendChild(sum);
+          det.appendChild(pre);
+          card.appendChild(det);
+        }
+        mount.appendChild(card);
+      });
+    }
+
+    async function loadHistory() {
+      var st = uiState.historyStatus ? ('?status=' + encodeURIComponent(uiState.historyStatus)) : '';
+      try {
+        var data = await apiJson('/api/requests' + st);
+        uiState.historyItems = data.requests || [];
+        uiState.historyLoaded = true;
+        renderHistoryList();
+      } catch (err) {
+        showToast('History load failed: ' + err.message);
+      }
+    }
+
+    async function refreshDelegations(silent) {
+      try {
+        var data = await apiJson('/api/delegations');
+        var list = document.getElementById('delegations-list');
+        if (!list) return;
+        var revSet = new Set(data.revoked || []);
+        var delegs = data.delegations || [];
+        list.replaceChildren();
+        if (!delegs.length) {
+          list.appendChild(makeEl('li', '', 'None'));
+        } else {
+          delegs.forEach(function (d) {
+            var li = document.createElement('li');
+            var info = document.createElement('span');
+            info.appendChild(makeEl('code', '', d.id));
+            info.appendChild(document.createTextNode(' · ' + d.repo + ' · ' + d.action + ' (exp ' + fmtUnix(d.expires_at) + ')'));
+            li.appendChild(info);
+            if (revSet.has(d.id)) {
+              li.appendChild(makeEl('span', 'badge badge-err', 'REVOKED'));
+            } else {
+              var b = makeEl('button', 'btn-revoke-json', 'Revoke');
+              b.type = 'button';
+              b.onclick = function () { revokeViaApi(d.id, b); };
+              li.appendChild(b);
+            }
+            list.appendChild(li);
+          });
+        }
+        var activeCount = delegs.filter(function (d) { return !revSet.has(d.id); }).length;
+        syncCounts(document.querySelectorAll('#ssr-pending-mount > div').length, activeCount);
+        if (!silent) showToast('Delegations synced');
+      } catch (err) {
+        if (!silent) showToast('Sync failed: ' + err.message);
+      }
+    }
+
+    async function revokeViaApi(id, btn) {
+      if (btn) btn.disabled = true;
+      try {
+        await apiJson('/api/revoke', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: id })
+        });
+        await refreshDelegations(true);
+        showToast('Delegation revoked');
+      } catch (err) {
+        if (btn) btn.disabled = false;
+        showToast('Revoke failed: ' + err.message);
+      }
+    }
+
+    async function refreshKeychainsFragment() {
+      var res = await fetch('/', { credentials: 'same-origin' });
+      var html = await res.text();
+      var doc = new DOMParser().parseFromString(html, 'text/html');
+      var nextKc = doc && doc.getElementById('keychains-mount');
+      var curKc = document.getElementById('keychains-mount');
+      if (nextKc && curKc) {
+        curKc.innerHTML = nextKc.innerHTML;
+      }
+    }
+
+    function ensureAdminTabButton() {
+      var tabs = document.getElementById('workspace-tabs');
+      var kcMount = document.getElementById('keychains-mount');
+      if (!tabs || !kcMount) return;
+      var hasKc = Boolean(kcMount.querySelector('#kc-section'));
+      var existing = tabs.querySelector('[data-tab="admin"]');
+      if (hasKc && !existing) {
+        var btn = makeEl('button', 'tab-btn', 'Access Keys');
+        btn.type = 'button';
+        btn.setAttribute('data-tab', 'admin');
+        btn.setAttribute('aria-selected', String(uiState.activeTab === 'admin'));
+        btn.onclick = function () { setTab('admin'); };
+        tabs.appendChild(btn);
+      }
+    }
+
+    function hydrateDashboard(skipCountAnim) {
+      applyPrefs();
+      var boot = readBoot();
+
+      var greetEl = document.getElementById('hero-greet');
+      if (greetEl) greetEl.textContent = greetingWord() + ', ' + (boot.approver || 'Approver');
+
+      var pCnt = document.querySelectorAll('#ssr-pending-mount > div').length;
+      var dCnt = countActiveDelegations();
+      syncCounts(pCnt, dCnt);
+      if (!skipCountAnim) {
+        var hp = document.getElementById('hero-pending-num');
+        var hd = document.getElementById('hero-deleg-num');
+        if (hp) countUp(hp, pCnt);
+        if (hd) countUp(hd, dCnt);
+      }
+
+      ensureAdminTabButton();
+      setTab(uiState.activeTab);
+      enhancePendingCards();
+
+      document.querySelectorAll('#workspace-tabs .tab-btn').forEach(function (btn) {
+        btn.onclick = function () { setTab(btn.getAttribute('data-tab')); };
+      });
+      document.querySelectorAll('[data-jump-tab]').forEach(function (btn) {
+        btn.onclick = function () { setTab(btn.getAttribute('data-jump-tab')); };
+      });
+
+      var heroClose = document.getElementById('btn-hero-close');
+      if (heroClose) heroClose.onclick = function () { prefs.heroDismissed = true; applyPrefs(); };
+      var restoreHero = document.getElementById('btn-restore-hero');
+      if (restoreHero) restoreHero.onclick = function () { prefs.heroDismissed = false; applyPrefs(); document.getElementById('theme-dialog').close(); };
+
+      var mascot = document.getElementById('btn-mascot');
+      if (mascot) {
+        mascot.onclick = function () {
+          mascot.classList.remove('is-poked');
+          void mascot.offsetWidth;
+          mascot.classList.add('is-poked');
+          celebrate(mascot, 9);
+        };
+      }
+
+      var dlg = document.getElementById('theme-dialog');
+      var openTheme = document.getElementById('btn-open-theme');
+      if (openTheme && dlg) {
+        openTheme.onclick = function () { openTheme.setAttribute('aria-expanded', 'true'); dlg.showModal(); };
+        dlg.addEventListener('close', function () { openTheme.setAttribute('aria-expanded', 'false'); });
+        dlg.addEventListener('click', function (e) { if (e.target === dlg) dlg.close(); });
+      }
+      var closeTheme = document.getElementById('btn-close-theme');
+      if (closeTheme && dlg) closeTheme.onclick = function () { dlg.close(); };
+
+      var hs = document.getElementById('hue-slider');
+      var fs = document.getElementById('font-slider');
+      var ml = document.getElementById('mode-light');
+      var md = document.getElementById('mode-dark');
+      if (hs) hs.oninput = function (e) { prefs.hue = Number(e.target.value); applyPrefs(); };
+      if (fs) fs.oninput = function (e) { prefs.font = Number(e.target.value); applyPrefs(); };
+      if (ml) ml.onclick = function () { prefs.dark = false; applyPrefs(); };
+      if (md) md.onclick = function () { prefs.dark = true; applyPrefs(); };
+
+      var pSearch = document.getElementById('pending-search');
+      if (pSearch) {
+        pSearch.value = uiState.pendingFilter;
+        pSearch.oninput = function (e) { uiState.pendingFilter = e.target.value; filterPendingDom(); };
+        pSearch.onkeydown = function (e) { if (e.key === 'Enter' && !(e.isComposing || e.keyCode === 229)) e.preventDefault(); };
+      }
+
+      var intBtns = document.querySelectorAll('#panel-pending .toolbar button[data-integrity]');
+      intBtns.forEach(function (btn) {
+        btn.setAttribute('aria-pressed', String(btn.getAttribute('data-integrity') === uiState.integrity));
+        btn.onclick = function () {
+          uiState.integrity = btn.getAttribute('data-integrity');
+          intBtns.forEach(function (b) {
+            b.setAttribute('aria-pressed', String(b === btn));
+          });
+          filterPendingDom();
+        };
+      });
+
+      var selAllBtn = document.getElementById('btn-toggle-select-all');
+      if (selAllBtn) {
+        selAllBtn.onclick = function () {
+          var boxes = document.querySelectorAll('#ssr-pending-mount > div:not([hidden]) .req-select');
+          var allChecked = boxes.length > 0 && Array.prototype.every.call(boxes, function (b) { return b.checked; });
+          Array.prototype.forEach.call(boxes, function (b) {
+            b.checked = !allChecked;
+            if (!allChecked) uiState.selectedIds.add(b.value); else uiState.selectedIds.delete(b.value);
+          });
+          updateBatchBar();
+        };
+      }
+
+      var bApp = document.getElementById('btn-batch-approve');
+      var bDeny = document.getElementById('btn-batch-deny');
+      var bClr = document.getElementById('btn-batch-clear');
+      if (bApp) bApp.onclick = function () { runBatchDecide('single'); };
+      if (bDeny) bDeny.onclick = function () { runBatchDecide('deny'); };
+      if (bClr) bClr.onclick = function () {
+        uiState.selectedIds.clear();
+        document.querySelectorAll('#ssr-pending-mount .req-select').forEach(function (b) { b.checked = false; });
+        updateBatchBar();
+      };
+
+      var syncP = document.getElementById('btn-sync-pending');
+      if (syncP) syncP.onclick = function () { refreshPending(false); };
+      var syncD = document.getElementById('btn-sync-delegs');
+      if (syncD) syncD.onclick = function () { refreshDelegations(false); };
+      var syncAll = document.getElementById('btn-refresh-all');
+      if (syncAll) {
+        syncAll.onclick = function () {
+          refreshPending(true);
+          refreshDelegations(true);
+          if (uiState.historyLoaded) loadHistory();
+          showToast('Synced with server');
+        };
+      }
+
+      var hSearch = document.getElementById('history-search');
+      if (hSearch) {
+        hSearch.value = uiState.historyFilter;
+        hSearch.oninput = function (e) { uiState.historyFilter = e.target.value; renderHistoryList(); };
+        hSearch.onkeydown = function (e) { if (e.key === 'Enter' && !(e.isComposing || e.keyCode === 229)) e.preventDefault(); };
+      }
+      document.querySelectorAll('[data-hstatus]').forEach(function (btn) {
+        btn.setAttribute('aria-pressed', String(btn.getAttribute('data-hstatus') === uiState.historyStatus));
+        btn.onclick = function () {
+          uiState.historyStatus = btn.getAttribute('data-hstatus') || '';
+          document.querySelectorAll('[data-hstatus]').forEach(function (b) {
+            b.setAttribute('aria-pressed', String(b === btn));
+          });
+          loadHistory();
+        };
+      });
+      var hReload = document.getElementById('btn-reload-history');
+      if (hReload) hReload.onclick = function () { loadHistory(); };
+    }
+
+    document.addEventListener('pointerdown', function (e) {
+      if (reducedMotion()) return;
+      var host = e.target.closest('.btn-primary, .btn-secondary, .btn-ok, .btn-danger, .chip-btn, .seg-btn, .tab-btn, .icon-btn');
+      if (!host || host.disabled) return;
+      var rect = host.getBoundingClientRect();
+      var size = Math.hypot(rect.width, rect.height) * 2;
+      var dot = document.createElement('span');
+      dot.className = 'ripple';
+      dot.style.cssText = 'inline-size:' + size + 'px;block-size:' + size + 'px;inset-inline-start:' + (e.clientX - rect.left) + 'px;inset-block-start:' + (e.clientY - rect.top) + 'px;';
+      dot.addEventListener('animationend', function () { dot.remove(); });
+      host.appendChild(dot);
+    });
+
+    function replaceBodyPreservingScroll(h, x, y, message, doCelebrate) {
+      var doc = new DOMParser().parseFromString(h, 'text/html');
+      if (doc && doc.body) {
+        document.body.innerHTML = doc.body.innerHTML;
+        history.replaceState(null, '', '/');
+        hydrateDashboard(true);
+        window.scrollTo(x,y);
+        if (doCelebrate) celebrate();
+        if (message) showToast(message);
+      }
+    }
+
+    document.addEventListener('submit', function (e) {
+      var f = e.target;
+      if (!f || f.tagName !== 'FORM') return;
+      var act = f.getAttribute('action') || '';
+      if (act === '/logout' || act === '/login') return;
+      e.preventDefault();
+      var x = window.scrollX, y = window.scrollY;
+      var fd = new FormData(f);
+      if (e.submitter && e.submitter.name) {
+        fd.set(e.submitter.name, e.submitter.value || '');
+      }
+
+      if (act === '/approve') {
+        var mode = String(fd.get('mode') || 'single');
+        var reqId = String(fd.get('req_id') || '');
+        apiJson('/api/decide', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            req_id: reqId,
+            mode: mode,
+            deny_reason: String(fd.get('deny_reason') || '')
+          })
+        }).then(function () {
+          uiState.selectedIds.delete(reqId);
+          return Promise.all([refreshPending(true), mode === 'delegate_30m' ? refreshDelegations(true) : Promise.resolve()]);
+        }).then(function () {
+          if (uiState.historyLoaded) loadHistory();
+          window.scrollTo(x,y);
+          if (mode !== 'deny') celebrate();
+          showToast(mode === 'deny' ? 'Request denied' : (mode === 'delegate_30m' ? 'Approved & delegated for 30m' : 'Request approved'));
+        }).catch(function (err) {
+          showToast('Decision failed: ' + err.message);
+        });
+        return;
+      }
+
+      if (act === '/revoke') {
+        revokeViaApi(String(fd.get('id') || ''), e.submitter);
+        return;
+      }
+
+      if (act === '/keychain/unbind') {
+        apiJson('/api/keychain/unbind', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            approver: String(fd.get('approver') || ''),
+            repo: String(fd.get('repo') || '')
+          })
+        }).then(refreshKeychainsFragment).then(function () {
+          window.scrollTo(x,y);
+          showToast('Repo unbound from keychain');
+        }).catch(function (err) {
+          showToast('Unbind failed: ' + err.message);
+        });
+        return;
+      }
+
+      if (act === '/keychain') {
+        var issueTok = fd.get('issue_token') ? true : false;
+        apiJson('/api/keychain/bind', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            approver: String(fd.get('approver') || ''),
+            repos: String(fd.get('repos') || ''),
+            issue_token: issueTok
+          })
+        }).then(function (out) {
+          return refreshKeychainsFragment().then(function () { return out; });
+        }).then(function (out) {
+          window.scrollTo(x,y);
+          celebrate();
+          showToast(out.token ? 'Keychain updated & token issued' : 'Keychain repos updated');
+        }).catch(function (err) {
+          showToast('Keychain update failed: ' + err.message);
+        });
+        return;
+      }
+
+      var body = new URLSearchParams();
+      fd.forEach(function (v, k) { body.append(k, v); });
+      fetch(act, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+        credentials: 'same-origin'
+      })
+        .then(function (r) { return r.text(); })
+        .then(function (h) {
+          replaceBodyPreservingScroll(h, x, y, 'Updated', false);
+        });
+    });
+
+    hydrateDashboard(false);
+    playEnter();
+  </script>
+</body>
+</html>

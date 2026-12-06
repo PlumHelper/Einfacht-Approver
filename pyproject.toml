@@ -16,3 +16,6 @@ einfacht-approver = "approver.cli:main"
 
 [tool.setuptools]
 packages = ["approver"]
+
+[tool.setuptools.package-data]
+"approver" = ["web/*.html"]
