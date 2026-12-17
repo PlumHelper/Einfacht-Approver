@@ -6,12 +6,14 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/einfacht-approver
-ExecStart=/usr/bin/python3 -m approver --host 127.0.0.1 --port 18443
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -m approver --host 127.0.0.1 --port 18443 --tls-host 0.0.0.0 --tls-port 18444 --tls-cert /etc/einfacht-approver/tls.crt --tls-key /etc/einfacht-approver/tls.key
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
+ProtectHome=yes
 ReadWritePaths=/var/lib/einfacht-approver
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
