@@ -319,6 +319,44 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         self.assertEqual(code, 404)
         self.assertEqual(body["error"], "not_found")
 
+    def test_receipts_reports_pending_count_across_decisions_and_ttl(self) -> None:
+        import time
+
+        from approver.store import PENDING_TTL_SEC
+
+        hdr_a = {"Authorization": f"Bearer {self.tok_a}"}
+        _, r1 = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "gate.off",
+            "target_path": "knobs.json", "prev_sha256": "p0", "target_sha256": "p1",
+        })
+        _, r2 = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "gate.off",
+            "target_path": "check_ab.py", "prev_sha256": "on", "target_sha256": "off",
+        })
+        _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-b", "action": "gate.off",
+            "target_path": "knobs.json", "prev_sha256": "p0", "target_sha256": "p2",
+        })
+        c0, rec0 = _http(self.url + "/receipts?repo=org/repo-a")
+        self.assertEqual((c0, rec0["pending_count"]), (200, 2))
+        self.assertEqual(_http(self.url + "/receipts?repo=org/repo-b")[1]["pending_count"], 1)
+
+        self.assertEqual(_http(self.url + "/api/decide", method="POST", headers=hdr_a,
+                               body={"req_id": r1["id"], "mode": "single"})[0], 200)
+        self.assertEqual(_http(self.url + "/api/withdraw", method="POST", headers=hdr_a,
+                               body={"req_id": r2["id"], "reason": "skip"})[0], 200)
+        # Expired pending row must not count toward pending_count
+        with self.store._tx() as c:
+            c.execute(
+                """INSERT INTO requests(id, display_id, repo, agent_id, action, target_path,
+                       prev_sha256, target_sha256, diff_summary, target_content, status,
+                       created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("req-ttl-old", "org/repo-a#999", "org/repo-a", "a", "gate.off",
+                 "old.py", "on", "off", "", "", "pending", int(time.time()) - PENDING_TTL_SEC - 10),
+            )
+        c1, rec1 = _http(self.url + "/receipts?repo=org/repo-a")
+        self.assertEqual((c1, rec1["pending_count"], len(rec1["receipts"])), (200, 0, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

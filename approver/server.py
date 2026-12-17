@@ -185,7 +185,11 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
             if not repo_name:
                 self._json(400, {"error": "missing_repo"})
                 return
-            self._json(200, {"repo": repo_name, "receipts": self.store.list_approved_receipts(repo_name)})
+            self._json(200, {
+                "repo": repo_name,
+                "receipts": self.store.list_approved_receipts(repo_name),
+                "pending_count": self.store.count_pending(repo_name),
+            })
         elif path.startswith("/requests/"):
             self._get_request_item(urllib.parse.unquote(path.split("/", 2)[2]))
         elif path in ("/api/requests", "/api/pending", "/api/delegations"):

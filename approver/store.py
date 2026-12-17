@@ -909,6 +909,15 @@ class ApproverStore:
             return None
         return rec if self._is_receipt_live(rec, revoked, now, include_expired=include_expired) else None
 
+    def count_pending(self, repo: str) -> int:
+        """Return the number of non-expired pending requests for `repo`."""
+        cutoff = int(time.time()) - PENDING_TTL_SEC
+        row = self._conn().execute(
+            "SELECT COUNT(*) AS cnt FROM requests WHERE repo=? AND status='pending' AND created_at > ?",
+            (repo, cutoff),
+        ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
     def list_approved_receipts(self, repo: str, *, include_expired: bool = False,
                                limit: int = 200) -> list[dict[str, Any]]:
         """Read-only fetch of active non-revoked receipts for `repo` (newest per transition)."""

@@ -429,6 +429,83 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
         pend3 = [p for p in self.store.list_requests(frozenset({"*"}), status="pending") if p["repo"] == anc_repo]
         self.assertEqual(len(pend3), 2)
 
+    def test_auto_cli_waits_for_pending_zero_and_syncs_e2e(self) -> None:
+        import subprocess
+        import time
+
+        import trust  # type: ignore[import-not-found]
+
+        root = Path(self.tmp.name)
+        repo_dir = root / "auto-cli"
+        shutil.copytree(EINFACHT_ZREFLECT, repo_dir / "zreflect",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copy2(EINFACHT_ROOT / "ruff.toml", repo_dir / "ruff.toml")
+        (repo_dir / "questions").mkdir()
+        q1 = repo_dir / "questions" / "01-a.md"
+        q2 = repo_dir / "questions" / "02-b.md"
+        q1.write_text("# A\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n", encoding="utf-8")
+        q2.write_text("# B\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n", encoding="utf-8")
+        trust.reseal(["zreflect/trust.py"], force_all=True, root=str(repo_dir), zdir=str(repo_dir / "zreflect"))
+        genv = {**os.environ, "EINFACHT_APPROVER_URL": self.base_url, "GIT_CONFIG_GLOBAL": "/dev/null"}
+        subprocess.run(["git", "init", "-q", str(repo_dir)], check=True, env=genv)
+        subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@e.com"], check=True, env=genv)
+        subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "t"], check=True, env=genv)
+        trust.init_anchors(str(repo_dir), pub_b64=self.store.key_info()[0])
+        anc_repo = trust.load_anchors(str(repo_dir))["repo"]
+        subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, env=genv)
+        subprocess.run(["git", "-C", str(repo_dir), "commit", "-qm", "init"], check=True, env=genv)
+
+        q1.write_text("# A v2\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n", encoding="utf-8")
+        q2.write_text("# B v2\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n", encoding="utf-8")
+        proc = subprocess.Popen(
+            [sys.executable, "zreflect/trust.py", "--auto", "120"],
+            cwd=repo_dir, env=genv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            pend: list[dict] = []
+            while time.monotonic() < deadline:
+                pend = [p for p in self.store.list_requests(frozenset({"*"}), status="pending") if p["repo"] == anc_repo]
+                if len(pend) == 2:
+                    break
+                time.sleep(0.1)
+            self.assertEqual(len(pend), 2)
+            for req in pend:
+                self.store.decide_request(req["id"], "single", approver="admin", allowed_repos=frozenset({"*"}))
+            out, err = proc.communicate(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 0, err + out)
+        self.assertEqual(trust.check_questions_against_anchor(
+            {"questions/01-a.md": q1.read_text(encoding="utf-8"), "questions/02-b.md": q2.read_text(encoding="utf-8")},
+            root=str(repo_dir),
+        ), [])
+
+        # Modify q1 again and withdraw it -> pending_count reaches 0 immediately -> triggers sync (rc=2, no hang)
+        q1.write_text("# A v3\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n", encoding="utf-8")
+        proc2 = subprocess.Popen(
+            [sys.executable, "zreflect/trust.py", "--auto"],
+            cwd=repo_dir, env=genv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            pend2: list[dict] = []
+            while time.monotonic() < deadline:
+                pend2 = [p for p in self.store.list_requests(frozenset({"*"}), status="pending") if p["repo"] == anc_repo]
+                if len(pend2) == 1:
+                    break
+                time.sleep(0.1)
+            self.assertEqual(len(pend2), 1)
+            self.store.withdraw_request(pend2[0]["id"], actor="admin", allowed_repos=frozenset({"*"}), reason="nope")
+            out2, err2 = proc2.communicate(timeout=15)
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait()
+        self.assertEqual(proc2.returncode, 2, err2 + out2)
+
 
 if __name__ == "__main__":
     unittest.main()
