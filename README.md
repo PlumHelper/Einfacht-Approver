@@ -178,7 +178,7 @@ ruff check .
 mypy approver --check-untyped-defs --ignore-missing-imports
 ```
 
-Tests verify `EINFACHT_ROOT` sibling fleet integration and live `icacls` NTFS ACL isolation (`tests/test_windows_acl.py`) across `ubuntu-latest` and `windows-latest` on Python 3.11, 3.12, and 3.13.
+Tests verify `EINFACHT_ROOT` sibling fleet integration and live `icacls` NTFS ACL isolation (`tests/test_windows_acl.py`) across `ubuntu-latest`, `macos-latest`, and `windows-latest` on Python 3.11.
 
 ## License
 
