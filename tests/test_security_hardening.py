@@ -449,8 +449,21 @@ class SecurityHardeningTests(unittest.TestCase):
             self.assertNotIn("http://", txt, tpl)
             self.assertNotIn("https://", txt, tpl)
         dash_tpl = (web_dir / "dashboard.html").read_text(encoding="utf-8")
+        login_tpl = (web_dir / "login.html").read_text(encoding="utf-8")
         self.assertIn("#panel-pending .toolbar button[data-integrity]", dash_tpl)
         self.assertNotIn("querySelectorAll('[data-integrity]')", dash_tpl)
+        for token in (
+            "bubble-up", "blob-drift", "burst-move", "burst-fade", "fx-host",
+            "btn-mascot", "celebrate(", "@keyframes bob", "@keyframes blink",
+            "@keyframes ring", "@keyframes poke", "@keyframes wiggle",
+            "renderPendingFromApi", "classifyRequestIntegrity",
+        ):
+            self.assertNotIn(token, dash_tpl, f"unexpected {token!r} in dashboard.html")
+            self.assertNotIn(token, login_tpl, f"unexpected {token!r} in login.html")
+        self.assertIn('id="btn-auto-refresh"', dash_tpl)
+        self.assertIn('role="switch"', dash_tpl)
+        self.assertIn("AUTO_REFRESH_MS = 10000", dash_tpl)
+        self.assertIn("fetch('/', { credentials: 'same-origin', cache: 'no-store' })", dash_tpl)
 
         login_html = ui.render_login("<script>alert(1)</script>")
         self.assertFalse(ui._SLOT_RE.search(login_html))

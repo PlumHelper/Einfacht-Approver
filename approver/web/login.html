@@ -99,9 +99,6 @@
 
     @keyframes rise { from { transform: translateY(18px) scale(0.97); } to { transform: none; } }
     @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
-    @keyframes bob { 0%, 100% { transform: translateY(0) rotate(-1.5deg); } 50% { transform: translateY(-5px) rotate(1.5deg); } }
-    @keyframes blink { 0%, 92%, 100% { transform: scaleY(1); } 95% { transform: scaleY(0.1); } }
-    @keyframes blob-drift { 0% { transform: translate(0, 0) rotate(0deg) scale(1); } 50% { transform: translate(10px, -8px) rotate(22deg) scale(1.07); } 100% { transform: translate(0, 0) rotate(0deg) scale(1); } }
     @keyframes ripple { from { transform: translate(-50%, -50%) scale(0); opacity: 0.16; } to { transform: translate(-50%, -50%) scale(1); opacity: 0; } }
     @keyframes dlg-in { from { transform: translateY(20px) scale(0.94); } to { transform: none; } }
 
@@ -131,18 +128,6 @@
       gap: 18px;
     }
 
-    .ambient-blob {
-      position: absolute;
-      pointer-events: none;
-      inline-size: 180px;
-      block-size: 160px;
-      inset-inline-end: -54px;
-      inset-block-start: -56px;
-      border-radius: 63% 37% 54% 46% / 55% 48% 52% 45%;
-      background: color-mix(in oklab, var(--accent) 16%, transparent);
-      animation: blob-drift 12s ease-in-out infinite;
-    }
-
     .brand-hero {
       position: relative;
       display: flex;
@@ -154,15 +139,6 @@
       inline-size: 64px;
       block-size: 68px;
       flex-shrink: 0;
-    }
-    .seal-mascot-body {
-      transform-origin: 50% 90%;
-      animation: bob 3.8s ease-in-out infinite;
-    }
-    .seal-mascot .eyes {
-      transform-box: fill-box;
-      transform-origin: center;
-      animation: blink 4.8s infinite;
     }
 
     h2 {
@@ -370,7 +346,6 @@
     </div>
 
     <section class="login-card" aria-label="Approver Sign In">
-      <div class="ambient-blob" aria-hidden="true"></div>
       <div class="brand-hero">
         <svg class="seal-mascot" viewBox="0 0 64 68" fill="none" aria-hidden="true">
           <ellipse cx="32" cy="63" rx="14" ry="3.2" fill="var(--ink-1)" opacity="0.08"/>
