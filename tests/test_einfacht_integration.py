@@ -327,7 +327,7 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
 
             repo_dir = root / "hybrid-repo"
             (repo_dir / "reflect-local").mkdir(parents=True)
-            (repo_dir / "knobs.json").write_text("{}\n", encoding="utf-8", newline="\n")
+            (repo_dir / "knobs.json").write_text('{"REFLECT_PARALLEL": false}\n', encoding="utf-8", newline="\n")
             new_sha = trust._sha256_norm_file(str(repo_dir / "knobs.json"))
             trust.write_anchors(str(repo_dir), {
                 "schema": 2, "repo": "org/hybrid",
@@ -386,6 +386,7 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
         shutil.copytree(EINFACHT_ZREFLECT, repo_dir / "zreflect",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         shutil.copy2(EINFACHT_ROOT / "ruff.toml", repo_dir / "ruff.toml")
+        (repo_dir / "knobs.json").write_text('{"REFLECT_PARALLEL": false}\n', encoding="utf-8", newline="\n")
         (repo_dir / "questions").mkdir()
         q1 = repo_dir / "questions" / "01-a.md"
         q2 = repo_dir / "questions" / "02-b.md"
@@ -440,6 +441,7 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
         shutil.copytree(EINFACHT_ZREFLECT, repo_dir / "zreflect",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         shutil.copy2(EINFACHT_ROOT / "ruff.toml", repo_dir / "ruff.toml")
+        (repo_dir / "knobs.json").write_text('{"REFLECT_PARALLEL": false}\n', encoding="utf-8", newline="\n")
         (repo_dir / "questions").mkdir()
         q1 = repo_dir / "questions" / "01-a.md"
         q2 = repo_dir / "questions" / "02-b.md"
