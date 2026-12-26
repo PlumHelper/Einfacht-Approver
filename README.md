@@ -88,12 +88,11 @@ curl -s http://127.0.0.1:18443/pubkey | python3 -c \
   "import sys,json; print(json.load(sys.stdin)['public_key_pem'], end='')" > approver_pub.pem
 
 export EINFACHT_APPROVER_URL=http://127.0.0.1:18443
-export EINFACHT_APPROVER_PUB=$PWD/approver_pub.pem   # PEM text or a file path
 
-python3 zreflect/trust.py --init     # writes ANCHORS.json with this public key
+python3 zreflect/trust.py --init --pub "$PWD/approver_pub.pem"   # writes ANCHORS.json with this public key
 ```
 
-Other ways to supply the key: install it at `/etc/einfacht-approver/signing_pub.pem` on POSIX or `%ProgramData%\einfacht-approver\signing_pub.pem` on Windows (`zreflect/trust.py` checks both automatically), or edit `PINNED_APPROVER_PUB` in `zreflect/trust.py` and reseal. The built-in default is the author's key and will not verify your receipts.
+Or install the public key at `/etc/einfacht-approver/signing_pub.pem` (POSIX) or `%ProgramData%\einfacht-approver\signing_pub.pem` (Windows) and run `python3 zreflect/trust.py --init` with no flag; `zreflect/trust.py` fails closed if neither is supplied.
 
 `ANCHORS.json["repo"]` is `<owner>/<repo>` taken from `origin` (the directory name if there is no remote). It must match a repo in the approver's keychain.
 
