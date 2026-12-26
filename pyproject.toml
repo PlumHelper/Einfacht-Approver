@@ -13,6 +13,7 @@ dependencies = ["cryptography>=42"]
 
 [project.scripts]
 einfacht-approver = "approver.cli:main"
+einfacht-approve = "approver.client:main"
 
 [tool.setuptools]
 packages = ["approver"]
