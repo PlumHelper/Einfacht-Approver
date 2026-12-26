@@ -723,6 +723,8 @@ class ApproverStore:
                            allowed_repos: frozenset[str]) -> None:
         if not can_access_repo(allowed_repos, req["repo"]):
             raise ForbiddenError(f"approver {approver!r} cannot access {req['repo']!r}")
+        if req["action"] == "key.rotate" and "*" not in allowed_repos:
+            raise ForbiddenError("only wildcard owner can decide key.rotate")
 
     def _approve_one_in_tx(self, c: sqlite3.Connection, req: dict[str, Any],
                            *, approver: str, now: int) -> None:

@@ -145,7 +145,7 @@ class FleetStressTests(unittest.TestCase):
         )
         self.assertEqual(code_dec, 403)
 
-        # key.rotate & suite.switch remain single-approvable by repo-scoped approver; delegate_30m mode is removed (400)
+        # key.rotate requires wildcard owner (*); suite.switch remains repo-scoped. delegate_30m is removed (400).
         for act, tgt in (("key.rotate", "ANCHORS.json"), ("suite.switch", "zreflect/SEAL.json")):
             _, kr = _http(self.base_url + "/requests", method="POST", body={
                 "repo": "org/repo-01", "action": act,
@@ -157,11 +157,28 @@ class FleetStressTests(unittest.TestCase):
                 body={"req_id": kr["id"], "mode": "delegate_30m"},
             )
             self.assertEqual(code_kr_del, 400)
-            _, ok_dec = _http(
+            if act == "key.rotate":
+                code_kr_scoped, _ = _http(
+                    self.base_url + "/api/decide", method="POST",
+                    headers={"X-Approver-Pass": self.passes["shard_a"][0]},
+                    body={"req_id": kr["id"], "mode": "single"},
+                )
+                self.assertEqual(code_kr_scoped, 403)
+                code_kr_deny, _ = _http(
+                    self.base_url + "/api/decide", method="POST",
+                    headers={"X-Approver-Pass": self.passes["shard_a"][0]},
+                    body={"req_id": kr["id"], "mode": "deny", "deny_reason": "no"},
+                )
+                self.assertEqual(code_kr_deny, 403)
+                dec_pw = self.passes["owner"][0]
+            else:
+                dec_pw = self.passes["shard_a"][0]
+            code_ok, ok_dec = _http(
                 self.base_url + "/api/decide", method="POST",
-                headers={"X-Approver-Pass": self.passes["shard_a"][0]},
+                headers={"X-Approver-Pass": dec_pw},
                 body={"req_id": kr["id"], "mode": "single"},
             )
+            self.assertEqual(code_ok, 200)
             self.assertEqual(ok_dec["receipt"]["action"], act)
             self.assertIsNone(ok_dec["receipt"].get("delegation_id"))
 
