@@ -319,6 +319,18 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         self.assertEqual(code, 404)
         self.assertEqual(body["error"], "not_found")
 
+    def test_32000_char_mismatched_target_content_rejected(self) -> None:
+        fake_tc = "x" * 32000
+        code, body = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "seal.core",
+            "target_path": "reflect-local/settlers/q01.py",
+            "prev_sha256": "NONE",
+            "target_sha256": "0" * 64,
+            "target_content": fake_tc,
+        })
+        self.assertEqual(code, 400)
+        self.assertEqual(body["error"], "content_hash_mismatch")
+
     def test_receipts_reports_pending_count_across_decisions_and_ttl(self) -> None:
         import time
 

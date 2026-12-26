@@ -22,7 +22,6 @@ _PUBLIC_SUBMIT_FIELDS = frozenset({
     "deny_reason", "created_at", "decided_at", "receipt", "original_id",
 })
 _MAX_CONCURRENT_REQUESTS = 128
-_LEGACY_SUBMIT_CONTENT_TRUNCATION = 32000
 
 
 def _parse_repos_field(raw_val: Any) -> list[str]:
@@ -266,7 +265,7 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         tc = raw_tc if isinstance(raw_tc, str) else ""
         if action in ("question.create", "question.modify"):
             return self._validate_question_item(tc, tsha)
-        if tc and len(tc) != _LEGACY_SUBMIT_CONTENT_TRUNCATION:
+        if tc:
             exempt = action in ("key.rotate", "suite.switch", "principles.disable") or tsha in ("DELETED", "off", "on", "NONE")
             seal_tree = tpath == "zreflect/SEAL.json" and _seal_tree_matches(tc, tsha)
             if not exempt and not seal_tree and crypto.norm_content_sha256(tc) != tsha:
