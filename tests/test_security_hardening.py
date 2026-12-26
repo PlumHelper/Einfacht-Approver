@@ -260,22 +260,11 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(_http_raw(self.url + f"/requests/{r2_id}", headers={"Authorization": f"Bearer {tok2}"})[0], 200)
 
     def test_05_question_and_content_hash_integrity_and_dashboard_rendering(self) -> None:
-        tok_q = self.store.issue_thread_token("q-bot")
-        self.store.bind_keychain_many("q-bot", ["org/qrepo"])
-        hdr_q = {"Authorization": f"Bearer {tok_q}", "Content-Type": "application/json"}
         q_ok = "# Safe\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n"
         q_evil = "# Evil\n\n**Status:** ready-for-agent\n\n**Settling:** python3 a | grep b -- rc=0 => ok\n"
         evil_sha = crypto.norm_content_sha256(q_evil)
 
-        # Seed delegation for question.modify
-        _, seed_txt, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
-            "repo": "org/qrepo", "action": "question.modify", "target_path": "questions/01.md",
-            "prev_sha256": "p0", "target_sha256": crypto.norm_content_sha256(q_ok), "target_content": q_ok,
-        }).encode("utf-8"), headers={"Content-Type": "application/json"})
-        self.assertEqual(_http_raw(self.url + "/api/decide", method="POST", headers=hdr_q,
-                                   body=json.dumps({"req_id": json.loads(seed_txt)["id"], "mode": "delegate_30m"}).encode("utf-8"))[0], 200)
-
-        # Attacker sends empty or benign target_content with evil_sha -> MUST be 400 and never delegated (#12)
+        # Attacker sends empty or benign target_content with evil_sha -> MUST be 400 (#12)
         for spoof_tc in ("", q_ok):
             c_sp, sp_txt, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
                 "repo": "org/qrepo", "action": "question.modify", "target_path": "questions/02.md",
@@ -328,8 +317,8 @@ class SecurityHardeningTests(unittest.TestCase):
             "repo": "org/qrepo", "action": "question.modify", "target_path": "questions/05.md",
             "prev_sha256": "p0", "target_sha256": crypto.norm_content_sha256(good_pipe_q), "target_content": good_pipe_q,
         }).encode("utf-8"), headers={"Content-Type": "application/json"})
-        self.assertEqual(c_gp, 200)
-        self.assertEqual(json.loads(gp_txt)["status"], "approved_delegated")
+        self.assertEqual(c_gp, 201)
+        self.assertEqual(json.loads(gp_txt)["status"], "pending")
 
         # Dashboard renders FULL hashes, verified badge + target_content, AND unverified warning for summary-only (#7)
         verified_file = '{"verified": true}\n'

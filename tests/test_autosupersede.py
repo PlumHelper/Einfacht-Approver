@@ -166,17 +166,21 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
             "repo": "org/repo-a", "action": "gate.off",
             "target_path": "check_x.py", "prev_sha256": "on", "target_sha256": "off",
         })
-        # Batch with delegate_30m followed by invalid empty mode="" -> 400 and rolls back delegation too
+        # Batch with valid single decision followed by invalid empty mode="" -> 400 and rolls back
         c_bad, _ = _http(self.url + "/api/decide-batch", method="POST", headers=hdr_a, body={
             "decisions": [
-                {"req_id": r1["id"], "mode": "delegate_30m"},
+                {"req_id": r1["id"], "mode": "single"},
                 {"req_id": r1["id"], "mode": ""},
             ],
         })
         self.assertEqual(c_bad, 400)
         self.assertEqual(_http(self.url + f"/requests/{r1['id']}", headers=hdr_a)[1]["status"], "pending")
-        _, del_resp = _http(self.url + "/api/delegations", headers=hdr_a)
-        self.assertEqual(del_resp["delegations"], [])
+        # Removed delegate_30m mode and /api/delegations endpoint return 400 / 404
+        c_del_mode, _ = _http(self.url + "/api/decide", method="POST", headers=hdr_a, body={
+            "req_id": r1["id"], "mode": "delegate_30m",
+        })
+        self.assertEqual(c_del_mode, 400)
+        self.assertEqual(_http(self.url + "/api/delegations", headers=hdr_a)[0], 404)
 
         # Missing req_id rolls back prior valid decision
         c_404, _ = _http(self.url + "/api/decide-batch", method="POST", headers=hdr_a, body={
@@ -217,25 +221,38 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
 
     def test_get_receipts_excludes_revoked_expired_and_survives_over_200_rows(self) -> None:
         hdr_a = {"Authorization": f"Bearer {self.tok_a}"}
+        hdr_b = {"Authorization": f"Bearer {self.tok_b}"}
         hdr_admin = {"X-Approver-Pass": "pw"}
-        # One delegate_30m receipt whose delegation gets revoked, plus one valid receipt
-        q_seed = "# Seed\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n"
-        q_child = "# Child\n\n**Status:** ready-for-agent\n\n**Settling:** python3 -c pass -- rc=0 => ok\n"
-        _, r_del_seed = _http(self.url + "/requests", method="POST", body={
-            "repo": "org/repo-a", "action": "question.modify",
-            "target_path": "questions/01.md", "prev_sha256": "a0",
-            "target_sha256": norm_content_sha256(q_seed), "target_content": q_seed,
+        # Seed historical approved_delegated rows with delegation_id directly in SQLite
+        del_id = "del-legacy-001"
+        with self.store._tx() as c:
+            for idx, (rid, status, tgt) in enumerate((
+                ("req-leg-seed", "approved", "s_leg_seed"),
+                ("req-leg-child", "approved_delegated", "s_leg_child"),
+            )):
+                rec = {
+                    "id": f"rec-leg-{idx}",
+                    "delegation_id": del_id,
+                    "expires_at": 4_000_000_000,
+                }
+                c.execute(
+                    """INSERT INTO requests(id, display_id, repo, agent_id, action, target_path,
+                           prev_sha256, target_sha256, diff_summary, target_content, status,
+                           decided_by, receipt_json, created_at, decided_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (rid, f"org/repo-a#{700 + idx}", "org/repo-a", "a",
+                     "question.modify", f"questions/leg_{idx}.md", "p0", tgt, "", "",
+                     status, "admin", json.dumps(rec), 1_900_000_000 + idx, 1_900_000_000 + idx),
+                )
+
+        _, r_rev = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "seal.core",
+            "target_path": "zreflect/SEAL.json", "prev_sha256": "s0", "target_sha256": "s_rev",
         })
         self.assertEqual(_http(self.url + "/api/decide", method="POST", headers=hdr_a, body={
-            "req_id": r_del_seed["id"], "mode": "delegate_30m",
+            "req_id": r_rev["id"], "mode": "single",
         })[0], 200)
-        del_id = _http(self.url + f"/requests/{r_del_seed['id']}", headers=hdr_a)[1]["receipt"]["delegation_id"]
-        _, r_del_child = _http(self.url + "/requests", method="POST", body={
-            "repo": "org/repo-a", "action": "question.modify",
-            "target_path": "questions/02.md", "prev_sha256": "b0",
-            "target_sha256": norm_content_sha256(q_child), "target_content": q_child,
-        })
-        self.assertEqual(r_del_child["status"], "approved_delegated")
+        rev_rec_id = _http(self.url + f"/requests/{r_rev['id']}", headers=hdr_a)[1]["receipt"]["id"]
 
         _, r_keep = _http(self.url + "/requests", method="POST", body={
             "repo": "org/repo-a", "action": "seal.core",
@@ -245,7 +262,10 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
             "req_id": r_keep["id"], "mode": "single",
         })[0], 200)
 
-        # Revoke delegation (must hide both r_del_seed and r_del_child)
+        # Repo-scoped RBAC on /api/revoke: other repo 403, unknown id 403, own receipt id 200, admin legacy delegation 200
+        self.assertEqual(_http(self.url + "/api/revoke", method="POST", headers=hdr_b, body={"id": rev_rec_id})[0], 403)
+        self.assertEqual(_http(self.url + "/api/revoke", method="POST", headers=hdr_a, body={"id": "unknown-id"})[0], 403)
+        self.assertEqual(_http(self.url + "/api/revoke", method="POST", headers=hdr_a, body={"id": rev_rec_id})[0], 200)
         self.assertEqual(_http(self.url + "/api/revoke", method="POST", headers=hdr_admin, body={"id": del_id})[0], 200)
 
         # Insert 205 newer expired approved rows directly via store to verify LIMIT 200 doesn't evict r_keep

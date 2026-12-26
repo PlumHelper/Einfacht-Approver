@@ -157,10 +157,6 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         ident = self._require_auth()
         if not ident:
             return
-        if path == "/api/delegations":
-            delegs, rev = self.store.list_delegations(ident[1])
-            self._json(200, {"approver": ident[0], "allowed_repos": sorted(ident[1]), "delegations": delegs, "revoked": rev})
-            return
         status = qs.get("status", ["pending" if path == "/api/pending" else ""])[0] or None
         items = self.store.list_requests(ident[1], status=status)
         self._json(200, {"approver": ident[0], "allowed_repos": sorted(ident[1]), "requests": items, "pending": items})
@@ -191,7 +187,7 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
             })
         elif path.startswith("/requests/"):
             self._get_request_item(urllib.parse.unquote(path.split("/", 2)[2]))
-        elif path in ("/api/requests", "/api/pending", "/api/delegations"):
+        elif path in ("/api/requests", "/api/pending"):
             self._get_api_list(path, qs)
         else:
             self._json(404, {"error": "not_found"})

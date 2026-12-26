@@ -18,7 +18,6 @@ from typing import Any
 
 from . import crypto
 
-NON_DELEGABLE_ACTIONS = frozenset({"key.rotate", "suite.switch"})
 MAX_PENDING_PER_REPO = 100
 MAX_PENDING_TOTAL = 2000
 PENDING_TTL_SEC = 7 * 86400
@@ -63,18 +62,6 @@ CREATE INDEX IF NOT EXISTS idx_req_repo_status
 
 CREATE INDEX IF NOT EXISTS idx_req_display
     ON requests(display_id);
-
-CREATE TABLE IF NOT EXISTS delegations (
-    id TEXT PRIMARY KEY,
-    repo TEXT NOT NULL,
-    action TEXT NOT NULL,
-    approver TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_deleg_lookup
-    ON delegations(repo, action, expires_at DESC);
 
 CREATE TABLE IF NOT EXISTS revocations (
     id TEXT PRIMARY KEY,
@@ -514,7 +501,7 @@ class ApproverStore:
         return d
 
     def _sign_req_receipt(self, req: dict[str, Any], *, decided_by: str,
-                          delegation_id: str | None = None, ttl_sec: int = 3600) -> dict[str, Any]:
+                          ttl_sec: int = 3600) -> dict[str, Any]:
         now = int(time.time())
         exp = now + ttl_sec
         payload: dict[str, Any] = {
@@ -532,8 +519,6 @@ class ApproverStore:
         }
         if req.get("suite_seq") is not None:
             payload["suite_seq"] = int(req["suite_seq"])
-        if delegation_id:
-            payload["delegation_id"] = delegation_id
         return crypto.sign_receipt(self.priv, payload)
 
     @staticmethod
@@ -543,17 +528,6 @@ class ApproverStore:
         if isinstance(raw_seq, (bool, float)):
             raise ValueError("invalid suite_seq")
         return int(raw_seq)
-
-    def _active_delegation(self, c: sqlite3.Connection, repo: str, action: str, now: int) -> sqlite3.Row | None:
-        if action in NON_DELEGABLE_ACTIONS:
-            return None
-        return c.execute(
-            """SELECT d.* FROM delegations d
-               WHERE d.repo=? AND d.action=? AND d.expires_at > ?
-                 AND d.id NOT IN (SELECT id FROM revocations)
-               ORDER BY d.expires_at DESC LIMIT 1""",
-            (repo, action, now),
-        ).fetchone()
 
     @staticmethod
     def _normalize_request_fields(body: dict[str, Any], *, expected_repo: str | None = None) -> dict[str, Any]:
@@ -622,15 +596,6 @@ class ApproverStore:
         req_id, display_id = f"req-{uuid.uuid4().hex[:12]}", f"{fields['repo']}#{next_num}"
 
         status, decided_by, decided_at, receipt = "pending", "", None, None
-        deleg = self._active_delegation(c, fields["repo"], fields["action"], now)
-        if deleg is not None:
-            status, decided_by, decided_at = "approved_delegated", str(deleg["approver"]), now
-            receipt = self._sign_req_receipt(
-                {"id": req_id, "repo": fields["repo"], "action": fields["action"],
-                 "target_path": fields["target_path"], "prev_sha256": fields["prev"],
-                 "target_sha256": fields["target"], "suite_seq": suite_seq},
-                decided_by=decided_by, delegation_id=str(deleg["id"]),
-            )
 
         c.execute(
             """INSERT INTO requests(
@@ -754,23 +719,14 @@ class ApproverStore:
         return [self._row_to_dict(r) for r in chosen]
 
     @staticmethod
-    def _check_decide_auth(req: dict[str, Any], mode: str, approver: str,
+    def _check_decide_auth(req: dict[str, Any], approver: str,
                            allowed_repos: frozenset[str]) -> None:
         if not can_access_repo(allowed_repos, req["repo"]):
             raise ForbiddenError(f"approver {approver!r} cannot access {req['repo']!r}")
-        if req["action"] in NON_DELEGABLE_ACTIONS and mode == "delegate_30m":
-            raise ForbiddenError(f"{req['action']} cannot create delegations")
 
-    def _approve_one_in_tx(self, c: sqlite3.Connection, req: dict[str, Any], mode: str,
+    def _approve_one_in_tx(self, c: sqlite3.Connection, req: dict[str, Any],
                            *, approver: str, now: int) -> None:
-        deleg_id = None
-        if mode == "delegate_30m":
-            deleg_id = f"del-{uuid.uuid4().hex[:10]}"
-            c.execute(
-                "INSERT INTO delegations(id, repo, action, approver, expires_at, created_at) VALUES(?,?,?,?,?,?)",
-                (deleg_id, req["repo"], req["action"], approver, now + 1800, now),
-            )
-        receipt = self._sign_req_receipt(req, decided_by=approver, delegation_id=deleg_id)
+        receipt = self._sign_req_receipt(req, decided_by=approver)
         c.execute(
             "UPDATE requests SET status='approved', decided_by=?, receipt_json=?, decided_at=? WHERE id=?",
             (approver, json.dumps(receipt), now, req["id"]),
@@ -778,13 +734,13 @@ class ApproverStore:
 
     def _decide_one_in_tx(self, c: sqlite3.Connection, req_id: str, mode: str, *, approver: str,
                           allowed_repos: frozenset[str], deny_reason: str, now: int) -> dict[str, Any] | None:
-        if mode not in ("single", "delegate_30m", "deny"):
+        if mode not in ("single", "deny"):
             raise ValueError(f"invalid decide mode: {mode!r}")
         row = c.execute("SELECT * FROM requests WHERE id=?", (req_id,)).fetchone()
         if row is None:
             return None
         req = self._row_to_dict(row)
-        self._check_decide_auth(req, mode, approver, allowed_repos)
+        self._check_decide_auth(req, approver, allowed_repos)
         if req["status"] != "pending":
             return req
 
@@ -794,7 +750,7 @@ class ApproverStore:
                 (deny_reason.strip() or "denied by approver", approver, now, req_id),
             )
         else:
-            self._approve_one_in_tx(c, req, mode, approver=approver, now=now)
+            self._approve_one_in_tx(c, req, approver=approver, now=now)
         updated = c.execute("SELECT * FROM requests WHERE id=?", (req_id,)).fetchone()
         return self._row_to_dict(updated)
 
@@ -849,28 +805,21 @@ class ApproverStore:
             updated = c.execute("SELECT * FROM requests WHERE id=?", (req_id,)).fetchone()
             return self._row_to_dict(updated)
 
-    def list_delegations(self, allowed_repos: frozenset[str]) -> tuple[list[dict[str, Any]], list[str]]:
-        c = self._conn()
-        now = int(time.time())
-        rev = self.list_revocations()
-        if not allowed_repos:
-            return [], rev
-        if "*" in allowed_repos:
-            rows = c.execute("SELECT * FROM delegations WHERE expires_at > ? ORDER BY created_at DESC", (now,)).fetchall()
-        else:
-            placeholders = ",".join("?" for _ in allowed_repos)
-            rows = c.execute(
-                f"SELECT * FROM delegations WHERE repo IN ({placeholders}) AND expires_at > ? ORDER BY created_at DESC",  # noqa: S608 - placeholders only
-                [*sorted(allowed_repos), now],
-            ).fetchall()
-        return [dict(r) for r in rows], rev
-
     def revoke_id(self, target_id: str, *, allowed_repos: frozenset[str]) -> bool:
         now = int(time.time())
         with self._tx() as c:
-            row = c.execute("SELECT repo FROM delegations WHERE id=?", (target_id,)).fetchone()
+            row = c.execute(
+                """SELECT repo FROM requests
+                   WHERE id=?
+                      OR (receipt_json IS NOT NULL AND (
+                            json_extract(receipt_json, '$.payload.id')=?
+                         OR json_extract(receipt_json, '$.id')=?
+                      ))
+                   LIMIT 1""",
+                (target_id, target_id, target_id),
+            ).fetchone()
             if row is not None and not can_access_repo(allowed_repos, str(row["repo"])):
-                raise ForbiddenError("cannot revoke delegation for another repo")
+                raise ForbiddenError("cannot revoke receipt for another repo")
             if row is None and "*" not in allowed_repos:
                 raise ForbiddenError("only wildcard owner can revoke arbitrary id")
             c.execute("INSERT OR IGNORE INTO revocations(id, revoked_at) VALUES(?,?)", (target_id, now))

@@ -651,16 +651,6 @@
       font-weight: 700;
       cursor: pointer;
     }
-    #ssr-pending-mount form[action="/approve"] button[value="delegate_30m"] {
-      border: 1px solid color-mix(in oklab, var(--ai-ink) 35%, transparent);
-      background: var(--ai-bg);
-      color: var(--ai-ink);
-      min-block-size: 40px;
-      padding: 0 14px !important;
-      border-radius: 999px;
-      font-weight: 700;
-      cursor: pointer;
-    }
     #ssr-pending-mount form[action="/approve"] button[value="deny"] {
       border: 1px solid color-mix(in oklab, var(--err-ink) 35%, transparent);
       background: var(--err-bg);
@@ -668,39 +658,6 @@
       min-block-size: 40px;
       padding: 0 14px !important;
       border-radius: 999px;
-      font-weight: 700;
-      cursor: pointer;
-    }
-
-    /* Delegations list */
-    .deleg-list {
-      list-style: none;
-      margin: 0;
-      padding: 0;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .deleg-list > li {
-      background: var(--surface-2);
-      border: 1px solid var(--hairline);
-      border-radius: 14px;
-      padding: 10px 14px;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 0.88rem;
-    }
-    .deleg-list button[type="submit"], .deleg-list .btn-revoke-json {
-      border: 1px solid color-mix(in oklab, var(--err-ink) 30%, transparent);
-      background: var(--err-bg);
-      color: var(--err-ink);
-      min-block-size: 34px;
-      padding: 0 12px;
-      border-radius: 999px;
-      font-size: 0.78rem;
       font-weight: 700;
       cursor: pointer;
     }
@@ -1010,8 +967,7 @@
           <div class="hero-text">
             <div class="hero-greet" id="hero-greet">Welcome back</div>
             <div class="hero-sub">
-              You have <b id="hero-pending-num" data-countup="0"><!--PENDING_COUNT--></b> pending request(s) and
-              <b id="hero-deleg-num" data-countup="0"><!--DELEGATIONS_COUNT--></b> active delegation(s).
+              You have <b id="hero-pending-num" data-countup="0"><!--PENDING_COUNT--></b> pending request(s).
             </div>
             <div class="hero-cta">
               <button type="button" class="btn-primary" data-jump-tab="pending">Review Queue</button>
@@ -1029,10 +985,6 @@
         </button>
         <button type="button" class="tab-btn" data-tab="history" aria-selected="false">
           <span>History</span>
-        </button>
-        <button type="button" class="tab-btn" data-tab="delegations" aria-selected="false">
-          <span>Delegations</span>
-          <span class="badge badge-neutral" id="tab-deleg-count"><!--DELEGATIONS_COUNT--></span>
         </button>
       </nav>
 
@@ -1087,17 +1039,6 @@
           <div id="history-meta" style="font-size:0.78rem;color:var(--ink-3);font-variant-numeric:tabular-nums;"></div>
         </div>
         <div class="history-grid" id="history-mount"></div>
-      </section>
-
-      <!-- Panel 3: Active Delegations -->
-      <section class="panel anim-stagger" id="panel-delegations" aria-label="Active Delegations" hidden>
-        <div class="m3-card">
-          <div class="section-head">
-            <h3>Active Delegations (<span id="deleg-count-text"><!--DELEGATIONS_COUNT--></span>)</h3>
-            <button type="button" class="chip-btn" id="btn-sync-delegs">Refresh</button>
-          </div>
-          <ul class="deleg-list" id="delegations-list"><!--DELEGATIONS_LIST--></ul>
-        </div>
       </section>
 
       <!-- Admin-only mount (injected by backend solely for wildcard owner) -->
@@ -1197,8 +1138,8 @@
 
     function readBoot() {
       var el = document.getElementById('ef-boot');
-      if (!el) return { approver: '', allowed_repos: [], is_admin: false, non_delegable_actions: [] };
-      try { return JSON.parse(el.textContent || '{}'); } catch (_) { return { approver: '', allowed_repos: [], is_admin: false, non_delegable_actions: [] }; }
+      if (!el) return { approver: '', allowed_repos: [], is_admin: false };
+      try { return JSON.parse(el.textContent || '{}'); } catch (_) { return { approver: '', allowed_repos: [], is_admin: false }; }
     }
 
     function reducedMotion() {
@@ -1303,14 +1244,10 @@
       return 'Good evening';
     }
 
-    function syncCounts(pendingCount, delegCount) {
+    function syncCounts(pendingCount) {
       ['pending-count-text', 'tab-pending-count', 'hero-pending-num'].forEach(function (id) {
         var el = document.getElementById(id);
         if (el) el.textContent = String(pendingCount);
-      });
-      ['deleg-count-text', 'tab-deleg-count', 'hero-deleg-num'].forEach(function (id) {
-        var el = document.getElementById(id);
-        if (el) el.textContent = String(delegCount);
       });
     }
 
@@ -1327,7 +1264,6 @@
       var panels = {
         pending: document.getElementById('panel-pending'),
         history: document.getElementById('panel-history'),
-        delegations: document.getElementById('panel-delegations'),
         admin: kcMount
       };
       Object.keys(panels).forEach(function (k) {
@@ -1353,10 +1289,6 @@
       var n = uiState.selectedIds.size;
       cnt.textContent = String(n);
       bar.hidden = n === 0;
-    }
-
-    function countActiveDelegations() {
-      return document.querySelectorAll('#delegations-list > li form[action="/revoke"], #delegations-list .btn-revoke-json').length;
     }
 
     function filterPendingDom() {
@@ -1497,12 +1429,6 @@
         pendingSwapped = true;
       }
 
-      var nextDelegs = doc.getElementById('delegations-list');
-      var curDelegs = document.getElementById('delegations-list');
-      if (nextDelegs && curDelegs) {
-        curDelegs.innerHTML = nextDelegs.innerHTML;
-      }
-
       var nextKc = doc.getElementById('keychains-mount');
       var curKc = document.getElementById('keychains-mount');
       if (nextKc && curKc && (forceSwap || !isEditingInside('#kc-bind-form'))) {
@@ -1511,10 +1437,9 @@
       }
 
       var pCnt = curPending.querySelectorAll(':scope > div').length;
-      var dCnt = countActiveDelegations();
-      syncCounts(pCnt, dCnt);
+      syncCounts(pCnt);
       window.scrollTo(x, y);
-      return { pendingCount: pCnt, delegCount: dCnt, pendingSwapped: pendingSwapped };
+      return { pendingCount: pCnt, pendingSwapped: pendingSwapped };
     }
 
     async function refreshFromBackend(opts) {
@@ -1688,10 +1613,6 @@
       }
     }
 
-    async function refreshDelegations(silent) {
-      return refreshFromBackend({ silent: silent, forceSwap: !silent, message: silent ? undefined : 'Delegations refreshed from backend' });
-    }
-
     async function revokeViaApi(id, btn) {
       if (btn) btn.disabled = true;
       try {
@@ -1701,7 +1622,7 @@
           body: JSON.stringify({ id: id })
         });
         await refreshFromBackend({ silent: true, forceSwap: true });
-        showToast('Delegation revoked');
+        showToast('Receipt revoked');
       } catch (err) {
         if (btn) btn.disabled = false;
         showToast('Revoke failed: ' + err.message);
@@ -1737,13 +1658,10 @@
       if (greetEl) greetEl.textContent = greetingWord() + ', ' + (boot.approver || 'Approver');
 
       var pCnt = document.querySelectorAll('#ssr-pending-mount > div').length;
-      var dCnt = countActiveDelegations();
-      syncCounts(pCnt, dCnt);
+      syncCounts(pCnt);
       if (!skipCountAnim) {
         var hp = document.getElementById('hero-pending-num');
-        var hd = document.getElementById('hero-deleg-num');
         if (hp) countUp(hp, pCnt);
-        if (hd) countUp(hd, dCnt);
       }
 
       ensureAdminTabButton();
@@ -1832,8 +1750,6 @@
 
       var syncP = document.getElementById('btn-sync-pending');
       if (syncP) syncP.onclick = function () { refreshPending(false); };
-      var syncD = document.getElementById('btn-sync-delegs');
-      if (syncD) syncD.onclick = function () { refreshDelegations(false); };
       var syncAll = document.getElementById('btn-refresh-all');
       if (syncAll) {
         syncAll.onclick = function () {
@@ -1919,7 +1835,7 @@
           return refreshFromBackend({ silent: true, forceSwap: true, includeHistory: uiState.historyLoaded });
         }).then(function () {
           window.scrollTo(x,y);
-          showToast(mode === 'deny' ? 'Request denied' : (mode === 'delegate_30m' ? 'Approved & delegated for 30m' : 'Request approved'));
+          showToast(mode === 'deny' ? 'Request denied' : 'Request approved');
         }).catch(function (err) {
           showToast('Decision failed: ' + err.message);
         });

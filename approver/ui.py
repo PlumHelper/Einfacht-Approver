@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import crypto
-from .store import NON_DELEGABLE_ACTIONS, ApproverStore
+from .store import ApproverStore
 
 _WEB_DIR = Path(__file__).with_name("web")
 _SLOT_RE = re.compile(r"<!--([A-Z0-9_]+)-->")
@@ -110,10 +110,6 @@ def _render_pending_card(req: dict[str, Any], *, seal_match_fn: Callable[[str, s
         f" · seq: <code>{html.escape(str(req['suite_seq']))}</code>"
         if req.get("suite_seq") is not None else ""
     )
-    deleg_btn = (
-        "" if req["action"] in NON_DELEGABLE_ACTIONS
-        else f"<button name='mode' value='delegate_30m' style='padding:8px 12px'>Delegate 30m ({html.escape(req['action'])})</button>"
-    )
     verified, badge_txt, badge_color, kind = request_content_meta(req, seal_match_fn=seal_match_fn)
     tc = str(req.get("target_content") or "")
     tc_status = "" if verified else " — UNVERIFIED"
@@ -140,24 +136,9 @@ def _render_pending_card(req: dict[str, Any], *, seal_match_fn: Callable[[str, s
         f"<form method='post' action='/approve' style='display:flex;gap:8px;flex-wrap:wrap'>"
         f"<input type='hidden' name='req_id' value='{html.escape(req['id'])}'>"
         f"<button name='mode' value='single' style='padding:8px 12px'>Approve Once</button>"
-        f"{deleg_btn}"
         f"<input type='text' name='deny_reason' placeholder='Deny reason' style='padding:6px;flex:1;min-width:180px'>"
         f"<button name='mode' value='deny' style='padding:8px 12px;color:#b00'>Deny</button>"
         f"</form></div>"
-    )
-
-
-def _render_delegation_row(deleg: dict[str, Any], rev_set: set[str]) -> str:
-    tail = (
-        " <b>[REVOKED]</b>"
-        if deleg["id"] in rev_set
-        else f" <form method='post' action='/revoke' style='display:inline'>"
-        f"<input type='hidden' name='id' value='{html.escape(deleg['id'])}'>"
-        f"<button type='submit'>Revoke</button></form>"
-    )
-    return (
-        f"<li><code>{html.escape(deleg['id'])}</code> · {html.escape(deleg['repo'])} · "
-        f"{html.escape(deleg['action'])}{tail}</li>"
     )
 
 
@@ -177,23 +158,17 @@ def render_dashboard(
 ) -> str:
     """Render the RBAC-scoped Approver dashboard HTML page."""
     pending = store.list_requests(allowed_repos, status="pending", limit=200)
-    delegs, revoked = store.list_delegations(allowed_repos)
-    rev_set = set(revoked)
     cards = [_render_pending_card(req, seal_match_fn=seal_match_fn) for req in pending]
-    deleg_rows = [_render_delegation_row(d, rev_set) for d in delegs]
     boot_json = json.dumps({
         "approver": approver,
         "allowed_repos": sorted(allowed_repos),
         "is_admin": "*" in allowed_repos,
-        "non_delegable_actions": sorted(NON_DELEGABLE_ACTIONS),
     }, ensure_ascii=False).replace("<", "\\u003c")
     return _fill_slots(_load_template("dashboard.html"), {
         "APPROVER_USER": html.escape(approver),
         "ALLOWED_REPOS": html.escape(", ".join(sorted(allowed_repos))),
         "PENDING_COUNT": str(len(cards)),
         "PENDING_CARDS": "".join(cards) or "<p>No pending requests.</p>",
-        "DELEGATIONS_COUNT": str(len(deleg_rows)),
-        "DELEGATIONS_LIST": "".join(deleg_rows) or "<li>None</li>",
         "KEYCHAINS_SECTION": _render_keychains_section(store, allowed_repos, banner),
         "BOOT_JSON": boot_json,
     })

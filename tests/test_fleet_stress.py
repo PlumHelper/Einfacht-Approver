@@ -125,7 +125,7 @@ class FleetStressTests(unittest.TestCase):
             self.assertEqual(len(rec_resp["receipts"]), 5)
             self.assertTrue(all(rec["repo"] == repo for rec in rec_resp["receipts"]))
 
-    def test_03_rbac_cross_repo_and_non_delegable_actions(self) -> None:
+    def test_03_rbac_cross_repo_and_suite_actions(self) -> None:
         _, r1 = _http(self.base_url + "/requests", method="POST", body={
             "repo": "org/repo-06", "action": "gate.off", "target_path": "knobs.json",
             "prev_sha256": "NONE", "target_sha256": "a" * 64,
@@ -145,7 +145,7 @@ class FleetStressTests(unittest.TestCase):
         )
         self.assertEqual(code_dec, 403)
 
-        # key.rotate & suite.switch cannot create delegate_30m delegations (even for owner)
+        # key.rotate & suite.switch remain single-approvable by repo-scoped approver; delegate_30m mode is removed (400)
         for act, tgt in (("key.rotate", "ANCHORS.json"), ("suite.switch", "zreflect/SEAL.json")):
             _, kr = _http(self.base_url + "/requests", method="POST", body={
                 "repo": "org/repo-01", "action": act,
@@ -156,7 +156,7 @@ class FleetStressTests(unittest.TestCase):
                 headers={"X-Approver-Pass": self.passes["owner"][0]},
                 body={"req_id": kr["id"], "mode": "delegate_30m"},
             )
-            self.assertEqual(code_kr_del, 403)
+            self.assertEqual(code_kr_del, 400)
             _, ok_dec = _http(
                 self.base_url + "/api/decide", method="POST",
                 headers={"X-Approver-Pass": self.passes["shard_a"][0]},
@@ -448,7 +448,7 @@ class FleetStressTests(unittest.TestCase):
         self.assertEqual(fresh_req["status"], "pending")
         self.assertNotEqual(fresh_req["id"], req_exp["id"])
 
-        # 5. Scoped token bound to org/repo-01 CANNOT approve org/repo-06 and CANNOT delegate_30m suite.switch
+        # 5. Scoped token bound to org/repo-01 CANNOT approve org/repo-06 and delegate_30m is rejected (400)
         self.store.bind_keychain_many("scoped-repo-01", ["org/repo-01"])
         scoped_tok = self.store.issue_thread_token("scoped-repo-01")
         _, sr = _http(self.base_url + "/requests", method="POST", body={
@@ -472,7 +472,7 @@ class FleetStressTests(unittest.TestCase):
             headers={"Authorization": f"Bearer {scoped_tok}"},
             body={"req_id": sw_own["id"], "mode": "delegate_30m"},
         )
-        self.assertEqual(c_sw_del, 403)
+        self.assertEqual(c_sw_del, 400)
 
         # 6. Float suite_seq, empty /api/revoke, Transfer-Encoding: chunked, and CSRF cross-origin checks
         c_flt, _ = _http(self.base_url + "/requests", method="POST", body={
