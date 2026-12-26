@@ -175,11 +175,11 @@ class ClientCLITests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("invalid --url", err)
 
-        # Verify standalone execution from /tmp with no package on PYTHONPATH
+        # Verify standalone execution with no package on PYTHONPATH (works cross-platform)
         client_script = Path(client.__file__).resolve()
         proc = subprocess.run(
             [sys.executable, str(client_script), "--url", self.url, "--token", self.tok_a, "list", "--json"],
-            cwd="/tmp",
+            cwd=tempfile.gettempdir(),
             capture_output=True,
             text=True,
             check=False,
