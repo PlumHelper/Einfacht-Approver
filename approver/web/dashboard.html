@@ -186,6 +186,7 @@
       align-items: center;
       gap: 8px;
       flex-shrink: 0;
+      flex-wrap: wrap;
     }
 
     .main-stage {
@@ -831,7 +832,7 @@
 
     .auto-refresh-toggle {
       min-block-size: 42px;
-      padding: 0 12px 0 8px;
+      padding: 0 8px 0 12px;
       gap: 8px;
       border-radius: var(--radius-pill);
       border: 1px solid var(--hairline);
@@ -979,9 +980,9 @@
       </div>
 
       <div class="top-actions">
-        <button type="button" class="chip-btn auto-refresh-toggle" id="btn-auto-refresh" role="switch" aria-checked="false" aria-label="Auto-refresh every 10 seconds" title="Auto-refresh every 10 seconds via backend">
+        <button type="button" class="chip-btn auto-refresh-toggle" id="btn-auto-refresh" role="switch" aria-checked="false" aria-label="Auto Refresh every 10 seconds" title="Auto Refresh every 10 seconds via backend">
+          <span class="switch-label">Auto Refresh</span>
           <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-          <span class="switch-label">Auto 10s</span>
         </button>
         <button type="button" class="icon-btn" id="btn-refresh-all" aria-label="Refresh data" title="Refresh from backend">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
