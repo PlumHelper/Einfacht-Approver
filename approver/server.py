@@ -244,6 +244,10 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         return {k: v[0] for k, v in parsed.items() if v}
 
     @staticmethod
+    def _is_question_path(tpath: str) -> bool:
+        return tpath.replace("\\", "/").lstrip("./").startswith("questions/")
+
+    @staticmethod
     def _validate_question_item(tc: str, tsha: str) -> tuple[str, str] | None:
         if tsha != "DELETED" and (not tc or crypto.norm_content_sha256(tc) != tsha):
             return ("content_hash_mismatch", "question target_content sha256 does not match target_sha256")
@@ -259,7 +263,7 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         tc = raw_tc if isinstance(raw_tc, str) else ""
         if len(tc.encode("utf-8")) > MAX_TARGET_CONTENT_BYTES:
             return ("content_too_large", f"target_content exceeds {MAX_TARGET_CONTENT_BYTES} UTF-8 bytes")
-        if action in ("question.create", "question.modify"):
+        if self._is_question_path(tpath) or action in ("question.create", "question.modify"):
             return self._validate_question_item(tc, tsha)
         if tc:
             exempt = action in ("key.rotate", "suite.switch") or tsha == "DELETED"

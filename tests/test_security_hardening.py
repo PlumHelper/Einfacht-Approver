@@ -265,13 +265,21 @@ class SecurityHardeningTests(unittest.TestCase):
         evil_sha = crypto.norm_content_sha256(q_evil)
 
         # Attacker sends empty or benign target_content with evil_sha -> MUST be 400 (#12)
-        for spoof_tc in ("", q_ok):
-            c_sp, sp_txt, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
-                "repo": "org/qrepo", "action": "question.modify", "target_path": "questions/02.md",
-                "prev_sha256": "p0", "target_sha256": evil_sha, "target_content": spoof_tc,
-            }).encode("utf-8"), headers={"Content-Type": "application/json"})
-            self.assertEqual(c_sp, 400)
-            self.assertEqual(json.loads(sp_txt)["error"], "content_hash_mismatch")
+        for act in ("question.modify", "file.edit"):
+            for spoof_tc in ("", q_ok):
+                c_sp, sp_txt, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
+                    "repo": "org/qrepo", "action": act, "target_path": "questions/02.md",
+                    "prev_sha256": "p0", "target_sha256": evil_sha, "target_content": spoof_tc,
+                }).encode("utf-8"), headers={"Content-Type": "application/json"})
+                self.assertEqual(c_sp, 400)
+                self.assertEqual(json.loads(sp_txt)["error"], "content_hash_mismatch")
+
+        # file.edit question delete (target_sha256=DELETED) allowed with empty target_content
+        c_qdel, _, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
+            "repo": "org/qrepo", "action": "file.edit", "target_path": "questions/02.md",
+            "prev_sha256": evil_sha, "target_sha256": "DELETED", "target_content": "",
+        }).encode("utf-8"), headers={"Content-Type": "application/json"})
+        self.assertIn(c_qdel, (200, 201))
 
         # Spoofed non-question content and spoofed SEAL.json tree digest also rejected (#7)
         c_nonq, _, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
@@ -282,7 +290,7 @@ class SecurityHardeningTests(unittest.TestCase):
 
         fake_seal_doc = json.dumps({"files": {"zreflect/a.py": {"file_sha256": "0" * 64}}, "tree_sha256": "d" * 64})
         c_fake_tree, fake_tree_txt, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
-            "repo": "org/qrepo", "action": "seal.core", "target_path": "zreflect/SEAL.json",
+            "repo": "org/qrepo", "action": "file.edit", "target_path": "zreflect/SEAL.json",
             "prev_sha256": "p0", "target_sha256": "d" * 64, "target_content": fake_seal_doc,
         }).encode("utf-8"), headers={"Content-Type": "application/json"})
         self.assertEqual(c_fake_tree, 400)
