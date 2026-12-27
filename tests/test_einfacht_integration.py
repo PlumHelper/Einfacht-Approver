@@ -110,11 +110,10 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
                     "schema": 1, "repo": f"org/app-{i}",
                     "approver_pub": self.store.key_info()[0],
                     "upstream_repo": "ArchivalEra/Einfacht",
-                    "lock_core": True,
                     "revoked_ids": [], "suite_seq": 1, "suite_tree_sha256": "",
-                    "knobs_sha256": trust._sha256_norm_file(str(repo_dir / "knobs.json")) or "NONE", "questions_dir": "questions",
+                    "knobs_sha256": trust._sha256_norm_file(str(repo_dir / "knobs.json")) or "NONE",
                     "custom_scripts": trust.local_scripts_map(str(repo_dir)),
-                    "off_gates": [], "principles": {}, "questions": {},
+                    "principles": {}, "questions": {},
                 })
                 r_upg = subprocess.run([sys.executable, "zreflect/trust.py", "--upgrade", str(suite_v2)],
                                        check=False, cwd=repo_dir, capture_output=True, text=True)
@@ -221,11 +220,11 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
                        capture_output=True, text=True)
         (legacy_repo / "PRINCIPLES.md").unlink()
         trust.write_anchors(str(legacy_repo), {
-            "schema": 1, "repo": "org/legacy-unlocked", "approver_pub": pub, "lock_core": False,
+            "schema": 1, "repo": "org/legacy-unlocked", "approver_pub": pub,
             "revoked_ids": [], "suite_seq": 1, "suite_tree_sha256": "",
             "knobs_sha256": trust._sha256_norm_file(str(legacy_repo / "knobs.json")) or "NONE",
-            "questions_dir": "questions", "custom_scripts": {}, "off_gates": [],
-            "principles": {"doc_py_sha256": "stale", "principles_md_sha256": "stale", "no_principles": False},
+            "custom_scripts": {},
+            "principles": {"doc_py_sha256": "stale", "principles_md_sha256": "stale"},
             "questions": {},
         })
         with trust._MockGhPath(str(root)):
@@ -333,9 +332,9 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
                 "schema": 2, "repo": "org/hybrid",
                 "approver_pub": pk_info["public_key_pem"],
                 "pq_pub": pk_info["pq_public_key_pem"],
-                "lock_core": False, "revoked_ids": [], "suite_seq": 1,
-                "knobs_sha256": "NONE", "questions_dir": "questions",
-                "local_scripts": {}, "off_gates": [], "principles": {}, "questions": {},
+                "revoked_ids": [], "suite_seq": 1,
+                "knobs_sha256": "NONE",
+                "local_scripts": {}, "principles": {}, "questions": {},
             })
             sub = _post_json(h_url + "/requests", {
                 "repo": "org/hybrid", "action": "gate.off",
@@ -366,9 +365,9 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
             trust.write_anchors(str(repo_dir), {
                 "schema": 2, "repo": "org/hybrid",
                 "approver_pub": pk_info["public_key_pem"],
-                "lock_core": False, "revoked_ids": [], "suite_seq": 1,
-                "knobs_sha256": "NONE", "questions_dir": "questions",
-                "local_scripts": {}, "off_gates": [], "principles": {}, "questions": {},
+                "revoked_ids": [], "suite_seq": 1,
+                "knobs_sha256": "NONE",
+                "local_scripts": {}, "principles": {}, "questions": {},
             })
             self.assertEqual(trust.check_knobs_anchor(root=str(repo_dir), receipt=rec), [])
         finally:
