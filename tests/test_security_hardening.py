@@ -288,38 +288,6 @@ class SecurityHardeningTests(unittest.TestCase):
         self.assertEqual(c_fake_tree, 400)
         self.assertEqual(json.loads(fake_tree_txt)["error"], "content_hash_mismatch")
 
-        # Bare-CR line endings in Settling must still be inspected for bare pipes (#12)
-        cr_evil_q = "# Evil\r**Status:** ready-for-agent\r**Settling:** python3 a | grep b -- rc=0 => ok\r"
-        c_cr, cr_txt, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
-            "repo": "org/qrepo", "action": "question.modify", "target_path": "questions/03.md",
-            "prev_sha256": "p0", "target_sha256": crypto.norm_content_sha256(cr_evil_q), "target_content": cr_evil_q,
-        }).encode("utf-8"), headers={"Content-Type": "application/json"})
-        self.assertEqual(c_cr, 400)
-        self.assertEqual(json.loads(cr_txt)["error"], "bare_pipe_unprotected")
-
-        # Quoted/trailing/test-f tricks cannot bypass pipeline guard; leading unquoted `set -o pipefail` passes (#17)
-        for bad_cmd in (
-            "false | true; echo 'pipefail'",
-            "false | true; test -f /etc/passwd",
-            "false | true; set -o pipefail",
-            "set -o pipefail; set +o pipefail; false | true",
-        ):
-            tr_q = f"# Trick\n\n**Status:** ready-for-agent\n\n**Settling:** {bad_cmd} -- rc=0 => ok\n"
-            c_tr, tr_txt, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
-                "repo": "org/qrepo", "action": "question.modify", "target_path": "questions/04.md",
-                "prev_sha256": "p0", "target_sha256": crypto.norm_content_sha256(tr_q), "target_content": tr_q,
-            }).encode("utf-8"), headers={"Content-Type": "application/json"})
-            self.assertEqual(c_tr, 400, bad_cmd)
-            self.assertEqual(json.loads(tr_txt)["error"], "bare_pipe_unprotected")
-
-        good_pipe_q = "# Guarded\n\n**Status:** ready-for-agent\n\n**Settling:** set -o pipefail; python3 a | grep b -- rc=0 => ok\n"
-        c_gp, gp_txt, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
-            "repo": "org/qrepo", "action": "question.modify", "target_path": "questions/05.md",
-            "prev_sha256": "p0", "target_sha256": crypto.norm_content_sha256(good_pipe_q), "target_content": good_pipe_q,
-        }).encode("utf-8"), headers={"Content-Type": "application/json"})
-        self.assertEqual(c_gp, 201)
-        self.assertEqual(json.loads(gp_txt)["status"], "pending")
-
         # Dashboard renders FULL hashes, verified badge + target_content, AND unverified warning for summary-only (#7)
         verified_file = '{"verified": true}\n'
         verified_sha = crypto.norm_content_sha256(verified_file)

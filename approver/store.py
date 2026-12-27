@@ -353,11 +353,9 @@ class ApproverStore:
         return None
 
     def bearer_identity(self, token: str | None) -> tuple[str, frozenset[str]] | None:
-        """Resolve a `thread_tokens` bearer token (or active session token) to `(approver, repos)`."""
+        """Resolve a `thread_tokens` bearer token to `(approver, repos)`."""
         hit = self.authenticate_bearer(token)
-        if hit is not None:
-            return hit[0], hit[1]
-        return self.session_identity((token or "").strip() or None)
+        return (hit[0], hit[1]) if hit is not None else None
 
     def _effective_repos(self, approver: str, static_repos: frozenset[str]) -> frozenset[str]:
         if "*" in static_repos:
@@ -440,11 +438,7 @@ class ApproverStore:
             return None
         return ident[0], self._effective_repos(ident[0], ident[1]), ident[2]
 
-    def verify_approver(self, passphrase: str) -> tuple[str, frozenset[str]] | None:
-        hit = self.authenticate_passphrase(passphrase)
-        return (hit[0], hit[1]) if hit is not None else None
-
-    def create_session(self, approver: str, repos: frozenset[str] = frozenset(), ttl_sec: int = 86400,
+    def create_session(self, approver: str, ttl_sec: int = 86400,
                        *, auth_kind: str = "passphrase", cred_hash: str = "") -> str:
         tok = secrets.token_urlsafe(32)
         exp = int(time.time()) + ttl_sec
@@ -532,12 +526,10 @@ class ApproverStore:
         return int(raw_seq)
 
     @staticmethod
-    def _normalize_request_fields(body: dict[str, Any], *, expected_repo: str | None = None) -> dict[str, Any]:
+    def _normalize_request_fields(body: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(body, dict):
             raise ValueError("request item must be an object")
-        repo = str(body.get("repo") or expected_repo or "").strip()
-        if expected_repo is not None and repo != expected_repo:
-            raise ValueError(f"item repo {repo!r} != {expected_repo!r}")
+        repo = str(body.get("repo") or "").strip()
         action = str(body.get("action") or "").strip()
         target_path = str(body.get("target_path") or "").strip()
         target_sha = str(body.get("target_sha256") or "")
@@ -568,7 +560,7 @@ class ApproverStore:
         c.execute(
             """DELETE FROM requests WHERE id IN (
                    SELECT id FROM requests
-                   WHERE status IN ('denied', 'withdrawn', 'superseded', 'expired')
+                   WHERE status IN ('denied', 'withdrawn', 'expired')
                       OR (status IN ('approved', 'approved_delegated') AND created_at <= ?)
                    ORDER BY created_at DESC, rowid DESC
                    LIMIT -1 OFFSET ?
@@ -728,8 +720,8 @@ class ApproverStore:
                            allowed_repos: frozenset[str]) -> None:
         if not can_access_repo(allowed_repos, req["repo"]):
             raise ForbiddenError(f"approver {approver!r} cannot access {req['repo']!r}")
-        if req["action"] == "key.rotate" and "*" not in allowed_repos:
-            raise ForbiddenError("only wildcard owner can decide key.rotate")
+        if req["action"] in ("key.rotate", "suite.switch") and "*" not in allowed_repos:
+            raise ForbiddenError(f"only wildcard owner can decide {req['action']}")
 
     def _approve_one_in_tx(self, c: sqlite3.Connection, req: dict[str, Any],
                            *, approver: str, now: int) -> None:

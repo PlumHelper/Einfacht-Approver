@@ -130,7 +130,8 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
             if not self.store.auth_rate_allowed(ip):
                 self._rate_limited = True
                 return None
-            ident = self.store.verify_approver(pw) or self.store.bearer_identity(pw)
+            hit = self.store.authenticate_passphrase(pw)
+            ident = (hit[0], hit[1]) if hit is not None else None
             if ident:
                 return ident
             self.store.record_auth_failure(ip)
@@ -166,7 +167,7 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
             return
         status = qs.get("status", ["pending" if path == "/api/pending" else ""])[0] or None
         items = self.store.list_requests(ident[1], status=status)
-        self._json(200, {"approver": ident[0], "allowed_repos": sorted(ident[1]), "requests": items, "pending": items})
+        self._json(200, {"approver": ident[0], "allowed_repos": sorted(ident[1]), "requests": items})
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -246,16 +247,6 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
     def _validate_question_item(tc: str, tsha: str) -> tuple[str, str] | None:
         if tsha != "DELETED" and (not tc or crypto.norm_content_sha256(tc) != tsha):
             return ("content_hash_mismatch", "question target_content sha256 does not match target_sha256")
-        norm_tc = tc.replace("\r\n", "\n").replace("\r", "\n")
-        for m in re.finditer(r"^\*\*Settling:\*\*\s*(.+)$", norm_tc, re.MULTILINE):
-            cmd = m.group(1).split(" -- ")[0].strip()
-            stripped = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", " ", cmd).replace("||", " ")
-            if "|" in stripped:
-                prefix = stripped[:stripped.index("|")]
-                has_pipefail = bool(re.search(r"(?:^|[;&])\s*set\s+(?:-\w+\s+)*-o\s+pipefail\b", prefix))
-                resets = bool(re.search(r"(?:^|[;&\s])set\s+\+o\s+pipefail\b", stripped))
-                if not has_pipefail or resets:
-                    return ("bare_pipe_unprotected", "Settling cmd uses unprotected pipeline; enable `set -o pipefail` before `|`")
         return None
 
     def _validate_submit_item(self, body: Any) -> tuple[str, str] | None:
@@ -271,7 +262,7 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         if action in ("question.create", "question.modify"):
             return self._validate_question_item(tc, tsha)
         if tc:
-            exempt = action in ("key.rotate", "suite.switch", "principles.disable") or tsha in ("DELETED", "off", "on", "NONE")
+            exempt = action in ("key.rotate", "suite.switch") or tsha == "DELETED"
             seal_tree = tpath == "zreflect/SEAL.json" and _seal_tree_matches(tc, tsha)
             if not exempt and not seal_tree and crypto.norm_content_sha256(tc) != tsha:
                 return ("content_hash_mismatch", "target_content sha256 does not match target_sha256")

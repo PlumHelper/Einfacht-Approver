@@ -145,7 +145,7 @@ class FleetStressTests(unittest.TestCase):
         )
         self.assertEqual(code_dec, 403)
 
-        # key.rotate requires wildcard owner (*); suite.switch remains repo-scoped. delegate_30m is removed (400).
+        # Both key.rotate and suite.switch require wildcard owner (*). delegate_30m is removed (400).
         for act, tgt in (("key.rotate", "ANCHORS.json"), ("suite.switch", "zreflect/SEAL.json")):
             _, kr = _http(self.base_url + "/requests", method="POST", body={
                 "repo": "org/repo-01", "action": act,
@@ -157,25 +157,21 @@ class FleetStressTests(unittest.TestCase):
                 body={"req_id": kr["id"], "mode": "delegate_30m"},
             )
             self.assertEqual(code_kr_del, 400)
-            if act == "key.rotate":
-                code_kr_scoped, _ = _http(
-                    self.base_url + "/api/decide", method="POST",
-                    headers={"X-Approver-Pass": self.passes["shard_a"][0]},
-                    body={"req_id": kr["id"], "mode": "single"},
-                )
-                self.assertEqual(code_kr_scoped, 403)
-                code_kr_deny, _ = _http(
-                    self.base_url + "/api/decide", method="POST",
-                    headers={"X-Approver-Pass": self.passes["shard_a"][0]},
-                    body={"req_id": kr["id"], "mode": "deny", "deny_reason": "no"},
-                )
-                self.assertEqual(code_kr_deny, 403)
-                dec_pw = self.passes["owner"][0]
-            else:
-                dec_pw = self.passes["shard_a"][0]
+            code_kr_scoped, _ = _http(
+                self.base_url + "/api/decide", method="POST",
+                headers={"X-Approver-Pass": self.passes["shard_a"][0]},
+                body={"req_id": kr["id"], "mode": "single"},
+            )
+            self.assertEqual(code_kr_scoped, 403)
+            code_kr_deny, _ = _http(
+                self.base_url + "/api/decide", method="POST",
+                headers={"X-Approver-Pass": self.passes["shard_a"][0]},
+                body={"req_id": kr["id"], "mode": "deny", "deny_reason": "no"},
+            )
+            self.assertEqual(code_kr_deny, 403)
             code_ok, ok_dec = _http(
                 self.base_url + "/api/decide", method="POST",
-                headers={"X-Approver-Pass": dec_pw},
+                headers={"X-Approver-Pass": self.passes["owner"][0]},
                 body={"req_id": kr["id"], "mode": "single"},
             )
             self.assertEqual(code_ok, 200)
@@ -325,10 +321,9 @@ class FleetStressTests(unittest.TestCase):
                         body={"req_id": req3["id"], "mode": "single"})
         self.assertEqual(c_d3, 403)
 
-        # Also verify the same ef-tok-... works via X-Approver-Pass and Web UI /login
-        c_xp, xp_list = _http(self.base_url + "/api/requests", headers={"X-Approver-Pass": tok})
-        self.assertEqual(c_xp, 200)
-        self.assertEqual(xp_list["approver"], "tid-bot-reviewer")
+        # X-Approver-Pass no longer aliases bearer tokens (403); Web UI /login still works
+        c_xp, _ = _http(self.base_url + "/api/requests", headers={"X-Approver-Pass": tok})
+        self.assertEqual(c_xp, 403)
         login_req = urllib.request.Request(
             self.base_url + "/login",
             data=urllib.parse.urlencode({"passphrase": tok}).encode("utf-8"),

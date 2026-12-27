@@ -25,15 +25,6 @@ def _fill_slots(template: str, slots: dict[str, str]) -> str:
     return _SLOT_RE.sub(lambda m: slots.get(m.group(1), m.group(0)), template)
 
 
-def request_content_badge(
-    req: dict[str, Any],
-    *,
-    seal_match_fn: Callable[[str, str], bool],
-) -> tuple[bool, str, str]:
-    """Classify request content integrity into `(verified, badge_text, color)`."""
-    return request_content_meta(req, seal_match_fn=seal_match_fn)[:3]
-
-
 def request_content_meta(
     req: dict[str, Any],
     *,
@@ -48,7 +39,7 @@ def request_content_meta(
         return True, "CONTENT VERIFIED (sha256 matches target_sha256)", "#1b6e2d", "verified"
     if tpath == "zreflect/SEAL.json" and tc and seal_match_fn(tc, tsha):
         return True, "SEAL TREE DIGEST PRESENT (verify target_content before signing)", "#1b6e2d", "verified"
-    if action in ("key.rotate", "suite.switch", "principles.disable") or tsha in ("DELETED", "off", "on", "NONE"):
+    if action in ("key.rotate", "suite.switch") or tsha == "DELETED":
         return False, "SYMBOLIC / DIGEST TARGET (no raw file hash binding)", "#8a5300", "symbolic"
     return False, "UNVERIFIED SUMMARY (target_content missing, truncated, or hash mismatch — inspect hashes carefully)", "#b00", "unverified"
 
@@ -113,8 +104,9 @@ def _render_pending_card(req: dict[str, Any], *, seal_match_fn: Callable[[str, s
     verified, badge_txt, badge_color, kind = request_content_meta(req, seal_match_fn=seal_match_fn)
     tc = str(req.get("target_content") or "")
     tc_status = "" if verified else " — UNVERIFIED"
+    open_attr = " open" if req.get("target_path") == "knobs.json" else ""
     tc_block = (
-        f"<details style='margin:6px 0'><summary style='cursor:pointer;font-size:12px'>"
+        f"<details{open_attr} style='margin:6px 0'><summary style='cursor:pointer;font-size:12px'>"
         f"Target content ({len(tc)} chars{tc_status})</summary>"
         f"<pre style='background:#f9f9f9;border:1px solid #ddd;padding:8px;max-height:260px;overflow:auto'>"
         f"{html.escape(tc)}</pre></details>"
