@@ -14,7 +14,13 @@ import urllib.parse
 from typing import Any
 
 from . import crypto, ui
-from .store import ApproverStore, ForbiddenError, QuotaExceededError, can_access_repo
+from .store import (
+    MAX_TARGET_CONTENT_BYTES,
+    ApproverStore,
+    ForbiddenError,
+    QuotaExceededError,
+    can_access_repo,
+)
 
 _PUBLIC_SUBMIT_FIELDS = frozenset({
     "id", "display_id", "repo", "action", "target_path",
@@ -22,6 +28,7 @@ _PUBLIC_SUBMIT_FIELDS = frozenset({
     "deny_reason", "created_at", "decided_at", "receipt", "original_id",
 })
 _MAX_CONCURRENT_REQUESTS = 128
+MAX_REQUEST_BODY_BYTES = 1_048_576
 
 
 def _parse_repos_field(raw_val: Any) -> list[str]:
@@ -205,7 +212,7 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         if n < 0:
             self._json(400, {"error": "bad_content_length"})
             return None
-        if n > 1_048_576:
+        if n > MAX_REQUEST_BODY_BYTES:
             self._json(413, {"error": "payload_too_large"})
             return None
         if n == 0:
@@ -259,6 +266,8 @@ class _ApproverHandler(http.server.BaseHTTPRequestHandler):
         tsha = str(body.get("target_sha256") or "").strip()
         raw_tc = body.get("target_content")
         tc = raw_tc if isinstance(raw_tc, str) else ""
+        if len(tc.encode("utf-8")) > MAX_TARGET_CONTENT_BYTES:
+            return ("content_too_large", f"target_content exceeds {MAX_TARGET_CONTENT_BYTES} UTF-8 bytes")
         if action in ("question.create", "question.modify"):
             return self._validate_question_item(tc, tsha)
         if tc:

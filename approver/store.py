@@ -22,6 +22,8 @@ MAX_PENDING_PER_REPO = 100
 MAX_PENDING_TOTAL = 2000
 PENDING_TTL_SEC = 7 * 86400
 MAX_HISTORY_ROWS = 5000
+MAX_DIFF_SUMMARY_CHARS = 16_000
+MAX_TARGET_CONTENT_BYTES = 262_144
 _AUTH_WINDOW_SEC = 60
 _AUTH_MAX_FAILURES = 5
 _AUTH_LOCKOUT_SEC = 60
@@ -541,6 +543,9 @@ class ApproverStore:
         target_sha = str(body.get("target_sha256") or "")
         if not (repo and action and target_path and target_sha.strip()):
             raise ValueError("missing required request fields")
+        target_content = str(body.get("target_content") or "")
+        if len(target_content.encode("utf-8")) > MAX_TARGET_CONTENT_BYTES:
+            raise ValueError(f"target_content exceeds {MAX_TARGET_CONTENT_BYTES} UTF-8 bytes")
         return {
             "repo": repo,
             "action": action,
@@ -548,8 +553,8 @@ class ApproverStore:
             "prev": str(body.get("prev_sha256") or "NONE"),
             "target": target_sha,
             "agent_id": str(body.get("agent_id") or "agent"),
-            "diff_summary": str(body.get("diff_summary") or "")[:16000],
-            "target_content": str(body.get("target_content") or "")[:262144],
+            "diff_summary": str(body.get("diff_summary") or "")[:MAX_DIFF_SUMMARY_CHARS],
+            "target_content": target_content,
             "suite_seq": ApproverStore._parse_suite_seq(body.get("suite_seq")),
         }
 

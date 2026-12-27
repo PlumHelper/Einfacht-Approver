@@ -351,6 +351,64 @@ class AutoSupersedeAndBatchTests(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertEqual(body["error"], "content_hash_mismatch")
 
+    def test_target_content_utf8_byte_bound_no_silent_truncation(self) -> None:
+        from approver.store import MAX_TARGET_CONTENT_BYTES
+
+        hdr_a = {"Authorization": f"Bearer {self.tok_a}"}
+        exact_tc = "a" * MAX_TARGET_CONTENT_BYTES
+        code, body = _http(self.url + "/requests", method="POST", headers=hdr_a, body={
+            "repo": "org/repo-a", "action": "seal.core",
+            "target_path": "reflect-local/settlers/exact.py",
+            "prev_sha256": "NONE",
+            "target_sha256": norm_content_sha256(exact_tc),
+            "target_content": exact_tc,
+        })
+        self.assertEqual(code, 201)
+        self.assertEqual(body["target_content"], exact_tc)
+
+        over_tc = "b" * (MAX_TARGET_CONTENT_BYTES + 1)
+        code, body = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "seal.core",
+            "target_path": "reflect-local/settlers/over.py",
+            "prev_sha256": "NONE",
+            "target_sha256": norm_content_sha256(over_tc),
+            "target_content": over_tc,
+        })
+        self.assertEqual(code, 400)
+        self.assertEqual(body["error"], "content_too_large")
+
+        # Multi-byte UTF-8 boundary: 87381 CJK chars = 262143 bytes (ok), 87382 = 262146 bytes (rejected)
+        cjk_ok = "中" * (MAX_TARGET_CONTENT_BYTES // 3)
+        code, body = _http(self.url + "/requests", method="POST", headers=hdr_a, body={
+            "repo": "org/repo-a", "action": "seal.core",
+            "target_path": "reflect-local/settlers/cjk_ok.py",
+            "prev_sha256": "NONE",
+            "target_sha256": norm_content_sha256(cjk_ok),
+            "target_content": cjk_ok,
+        })
+        self.assertEqual(code, 201)
+        self.assertEqual(body["target_content"], cjk_ok)
+
+        cjk_over = "中" * (MAX_TARGET_CONTENT_BYTES // 3 + 1)
+        code, body = _http(self.url + "/requests", method="POST", body={
+            "repo": "org/repo-a", "action": "seal.core",
+            "target_path": "reflect-local/settlers/cjk_over.py",
+            "prev_sha256": "NONE",
+            "target_sha256": norm_content_sha256(cjk_over),
+            "target_content": cjk_over,
+        })
+        self.assertEqual(code, 400)
+        self.assertEqual(body["error"], "content_too_large")
+
+        with self.assertRaises(ValueError):
+            self.store.submit_request({
+                "repo": "org/repo-a", "action": "seal.core",
+                "target_path": "reflect-local/settlers/direct_over.py",
+                "prev_sha256": "NONE",
+                "target_sha256": norm_content_sha256(over_tc),
+                "target_content": over_tc,
+            })
+
     def test_receipts_reports_pending_count_across_decisions_and_ttl(self) -> None:
         import time
 
