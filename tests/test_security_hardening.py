@@ -288,7 +288,7 @@ class SecurityHardeningTests(unittest.TestCase):
         }).encode("utf-8"), headers={"Content-Type": "application/json"})
         self.assertEqual(c_nonq, 400)
 
-        fake_seal_doc = json.dumps({"files": {"zreflect/a.py": {"file_sha256": "0" * 64}}, "tree_sha256": "d" * 64})
+        fake_seal_doc = json.dumps({"files": {"zreflect/a.py": "0" * 64}, "tree_sha256": "d" * 64})
         c_fake_tree, fake_tree_txt, _ = _http_raw(self.url + "/requests", method="POST", body=json.dumps({
             "repo": "org/qrepo", "action": "file.edit", "target_path": "zreflect/SEAL.json",
             "prev_sha256": "p0", "target_sha256": "d" * 64, "target_content": fake_seal_doc,

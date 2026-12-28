@@ -112,8 +112,8 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
                     "upstream_repo": "ArchivalEra/Einfacht",
                     "revoked_ids": [], "suite_seq": 1, "suite_tree_sha256": "",
                     "knobs_sha256": trust._sha256_norm_file(str(repo_dir / "knobs.json")) or "NONE",
-                    "custom_scripts": trust.local_scripts_map(str(repo_dir)),
-                    "principles": {}, "questions": {},
+                    "local_scripts": trust.local_scripts_map(str(repo_dir)),
+                    "questions": {},
                 })
                 r_upg = subprocess.run([sys.executable, "zreflect/trust.py", "--upgrade", str(suite_v2)],
                                        check=False, cwd=repo_dir, capture_output=True, text=True)
@@ -147,7 +147,7 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
 
                 # Approve via Approver v2 and verify offline receipt passes
                 sub = _post_json(self.base_url + "/requests", {
-                    "repo": f"org/app-{i}", "action": "seal.core",
+                    "repo": f"org/app-{i}", "action": "file.edit",
                     "target_path": "reflect-local/hook.py",
                     "prev_sha256": prev_sha, "target_sha256": new_sha,
                 })
@@ -197,7 +197,7 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
 
         # Normal approver receipts still carry TTL (~3600s) and key.rotate stays non-delegable
         normal_sub = _post_json(self.base_url + "/requests", {
-            "repo": "org/compat", "action": "gate.off", "target_path": "knobs.json",
+            "repo": "org/compat", "action": "file.edit", "target_path": "knobs.json",
             "prev_sha256": "NONE", "target_sha256": "f" * 64,
         })
         normal_dec = _post_json(
@@ -218,13 +218,13 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
         stale_pp.write_text("#!/bin/sh\nexec python3 reflect-local/hook.py pre-push\n", encoding="utf-8")
         subprocess.run([sys.executable, "zreflect/facts.py", "--init"], check=True, cwd=legacy_repo,
                        capture_output=True, text=True)
-        (legacy_repo / "PRINCIPLES.md").unlink()
+        (legacy_repo / "PRINCIPLES.md").unlink(missing_ok=True)
         trust.write_anchors(str(legacy_repo), {
             "schema": 1, "repo": "org/legacy-unlocked", "approver_pub": pub,
             "revoked_ids": [], "suite_seq": 1, "suite_tree_sha256": "",
             "knobs_sha256": trust._sha256_norm_file(str(legacy_repo / "knobs.json")) or "NONE",
-            "custom_scripts": {},
-            "principles": {"doc_py_sha256": "stale", "principles_md_sha256": "stale"},
+            "local_scripts": {},
+            "principles": {"principles_md_sha256": "stale"},
             "questions": {},
         })
         with trust._MockGhPath(str(root)):
@@ -233,7 +233,7 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
         self.assertEqual(r_upg.returncode, 0, r_upg.stderr + r_upg.stdout)
         anc = trust.load_anchors(str(legacy_repo))
         self.assertEqual(anc["schema"], 2)
-        self.assertNotIn("doc_py_sha256", anc["principles"])
+        self.assertNotIn("principles", anc)
         self.assertFalse(stale_pp.exists())
         self.assertEqual(trust.check_principles_repo(root=str(legacy_repo), receipt={"receipts": []}), [])
 
@@ -337,7 +337,7 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
                 "local_scripts": {}, "principles": {}, "questions": {},
             })
             sub = _post_json(h_url + "/requests", {
-                "repo": "org/hybrid", "action": "gate.off",
+                "repo": "org/hybrid", "action": "file.edit",
                 "target_path": "knobs.json", "prev_sha256": "NONE", "target_sha256": new_sha,
             })
             dec = _post_json(
