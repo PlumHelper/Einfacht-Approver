@@ -1,15 +1,19 @@
 """12-repo heterogeneous Einfacht Trust v2 fleet integration test against Approver v2."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 from approver import crypto
 from approver.server import create_server
@@ -42,6 +46,45 @@ def _post_json(url: str, body: dict, headers: dict[str, str] | None = None) -> d
         return json.loads(r.read().decode("utf-8"))
 
 
+def _fake_gh_entry(
+    *,
+    repo: str,
+    wf: str,
+    ref: str,
+    digest: str,
+    runner: str = "github-hosted",
+    ptype: str = "https://slsa.dev/provenance/v1",
+) -> dict:
+    return {
+        "verificationResult": {
+            "signature": {
+                "certificate": {
+                    "RunnerEnvironment": runner,
+                    "SourceRepository": repo,
+                    "SourceRepositoryRef": ref,
+                    "BuildSignerURI": f"https://github.com/{wf}@{ref}",
+                },
+            },
+            "statement": {
+                "predicateType": ptype,
+                "subject": [{"name": "zreflect/SEAL.json", "digest": {"sha256": digest}}],
+            },
+        },
+    }
+
+
+def _copy_suite_scaffold(dst: Path) -> None:
+    (dst / "zreflect").mkdir(parents=True, exist_ok=True)
+    shutil.copytree(
+        EINFACHT_ZREFLECT,
+        dst / "zreflect",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    (dst / "reflect-local").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(EINFACHT_ROOT / "reflect-local" / "ruff.toml", dst / "reflect-local" / "ruff.toml")
+
+
 @unittest.skipUnless((EINFACHT_ZREFLECT / "trust_core.py").is_file(),
                      "Requires Einfacht checkout (sibling directory or EINFACHT_ROOT)")
 class EinfachtFleetIntegrationTests(unittest.TestCase):
@@ -65,194 +108,210 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def _make_suite(self, path: Path, seq: int) -> dict:
+    def _make_suite(self, path: Path, *, doc_suffix: str = "") -> dict:
         import trust  # type: ignore[import-not-found]
-        import trust_core  # type: ignore[import-not-found]
 
-        (path / "zreflect").mkdir(parents=True, exist_ok=True)
-        shutil.copytree(EINFACHT_ZREFLECT, path / "zreflect", dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "SUITE.sig", "SUITE.sig.jsonl"))
-        shutil.copy2(EINFACHT_ROOT / "ruff.toml", path / "ruff.toml")
-        # Recompute sealed file hashes and bump suite_seq in SEAL.json, then emit v2 OIDC bundle
+        _copy_suite_scaffold(path)
+        if doc_suffix:
+            doc_p = path / "zreflect" / "doc.py"
+            doc_p.write_text(doc_p.read_text("utf-8") + doc_suffix, encoding="utf-8", newline="\n")
         trust.reseal(None, force_all=True, root=str(path), zdir=str(path / "zreflect"))
         seal_p = path / "zreflect" / "SEAL.json"
-        seal_d = json.loads(seal_p.read_text("utf-8"))
-        seal_d["suite_seq"] = seq
-        seal_d["tree_sha256"] = trust_core.compute_tree_sha(seal_d["files"])
-        seal_p.write_text(json.dumps(seal_d, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-        trust._write_stub_oidc_bundle(str(path / "zreflect"))
-        return seal_d
+        return json.loads(seal_p.read_text("utf-8"))
 
-    def test_12_repo_heterogeneous_upgrade_and_tamper_fleet(self) -> None:
-        import subprocess
+    def _init_fleet_repo(self, repo_dir: Path, suite_dir: Path, repo_name: str, *, with_git: bool = False) -> None:
+        import trust  # type: ignore[import-not-found]
 
+        shutil.copytree(suite_dir, repo_dir)
+        (repo_dir / "reflect-local" / "hook.py").write_text("# custom hook\n", encoding="utf-8", newline="\n")
+        (repo_dir / "reflect-local" / "measure_app.py").write_text(
+            "def measure():\n    return {}\n", encoding="utf-8", newline="\n"
+        )
+        (repo_dir / "knobs.json").write_text(
+            '{"REFLECT_RUFF": "reflect-local/ruff.toml"}\n', encoding="utf-8", newline="\n"
+        )
+        r_init = subprocess.run([sys.executable, "zreflect/facts.py", "--init"], check=False, cwd=repo_dir, capture_output=True, text=True)
+        self.assertEqual(r_init.returncode, 0, r_init.stderr + r_init.stdout)
+        trust.write_anchors(str(repo_dir), {
+            "schema": 2, "repo": repo_name,
+            "approver_pub": self.store.key_info()[0],
+            "revoked_ids": [],
+            "suite_tree_sha256": json.loads((repo_dir / "zreflect" / "SEAL.json").read_text("utf-8"))["tree_sha256"],
+            "knobs_sha256": trust._sha256_norm_file(str(repo_dir / "knobs.json")) or "NONE",
+            "local_scripts": trust.local_scripts_map(str(repo_dir)),
+            "policy_files": trust.policy_files_map(str(repo_dir)),
+            "questions": {},
+        })
+        if with_git:
+            genv = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}
+            subprocess.run(["git", "init", "-q", str(repo_dir)], check=True, env=genv)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@e.com"], check=True, env=genv)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "t"], check=True, env=genv)
+            subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, env=genv)
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-qm", "init"], check=True, env=genv)
+
+    def _approve_file_edit(self, repo_name: str, target_path: str, prev_sha: str, new_sha: str, target_content: str = "") -> dict:
+        payload = {
+            "repo": repo_name, "action": "file.edit",
+            "target_path": target_path,
+            "prev_sha256": prev_sha, "target_sha256": new_sha,
+        }
+        if target_content:
+            payload["target_content"] = target_content
+        sub = _post_json(self.base_url + "/requests", payload)
+        dec = _post_json(
+            self.base_url + "/api/decide",
+            {"req_id": sub["id"], "mode": "single"},
+            headers={"X-Approver-Pass": self.owner_pw},
+        )
+        return dec["receipt"]
+
+    def test_12_repo_heterogeneous_replace_and_tamper_fleet(self) -> None:
         import trust  # type: ignore[import-not-found]
 
         root = Path(self.tmp.name)
         suite_v1 = root / "suite_v1"
         suite_v2 = root / "suite_v2"
-        self._make_suite(suite_v1, seq=1)
-        self._make_suite(suite_v2, seq=2)
+        seal_v1 = self._make_suite(suite_v1)
+        seal_v2 = self._make_suite(suite_v2, doc_suffix="\n# v2 marker\n")
+        self.assertNotEqual(seal_v1["tree_sha256"], seal_v2["tree_sha256"])
 
-        with trust._MockGhPath(str(root)):
-            # 1. 4 repos on v1 -> upgrade to v2 preserving reflect-local/hook.py & measure_app.py
-            for i in range(4):
-                repo_dir = root / f"fleet-upgrade-{i}"
-                shutil.copytree(suite_v1, repo_dir)
-                (repo_dir / "reflect-local").mkdir(parents=True)
-                (repo_dir / "reflect-local" / "hook.py").write_text("# custom hook\n", encoding="utf-8", newline="\n")
-                (repo_dir / "reflect-local" / "measure_app.py").write_text(
-                    "def measure():\n    return {}\n", encoding="utf-8", newline="\n"
-                )
-                r_init = subprocess.run([sys.executable, "zreflect/facts.py", "--init"], check=False, cwd=repo_dir, capture_output=True, text=True)
-                self.assertEqual(r_init.returncode, 0, r_init.stderr + r_init.stdout)
-                trust.write_anchors(str(repo_dir), {
-                    "schema": 1, "repo": f"org/app-{i}",
-                    "approver_pub": self.store.key_info()[0],
-                    "upstream_repo": "ArchivalEra/Einfacht",
-                    "revoked_ids": [], "suite_seq": 1, "suite_tree_sha256": "",
-                    "knobs_sha256": trust._sha256_norm_file(str(repo_dir / "knobs.json")) or "NONE",
-                    "local_scripts": trust.local_scripts_map(str(repo_dir)),
-                    "questions": {},
-                })
-                r_upg = subprocess.run([sys.executable, "zreflect/trust.py", "--upgrade", str(suite_v2)],
-                                       check=False, cwd=repo_dir, capture_output=True, text=True)
-                self.assertEqual(r_upg.returncode, 0, r_upg.stderr + r_upg.stdout)
-                anc = trust.load_anchors(str(repo_dir))
-                self.assertEqual(anc["schema"], 2)
-                self.assertEqual(anc["suite_seq"], 2)
-                self.assertIn("reflect-local/hook.py", anc["local_scripts"])
-                self.assertEqual((repo_dir / "reflect-local" / "hook.py").read_text("utf-8"), "# custom hook\n")
+        # 1. 4 repos replace zreflect/ directly (preserving reflect-local/*) -> blocked until SEAL.json approved
+        for i in range(4):
+            repo_dir = root / f"fleet-replace-{i}"
+            repo_name = f"org/app-{i}"
+            self._init_fleet_repo(repo_dir, suite_v1, repo_name, with_git=True)
+            prev_seal_sha = trust._sha256_norm_file(str(repo_dir / "zreflect" / "SEAL.json")) or ""
+            shutil.rmtree(repo_dir / "zreflect")
+            shutil.copytree(suite_v2 / "zreflect", repo_dir / "zreflect")
+            new_seal_text = (repo_dir / "zreflect" / "SEAL.json").read_text("utf-8")
+            new_seal_sha = trust._sha256_norm_file(str(repo_dir / "zreflect" / "SEAL.json")) or ""
+            probs = trust.verify_problems(root=str(repo_dir), zdir=str(repo_dir / "zreflect"), receipt={"receipts": []})
+            self.assertEqual([p.code for p in probs], ["approval.receipt_required"])
+            rec = self._approve_file_edit(repo_name, "zreflect/SEAL.json", prev_seal_sha, new_seal_sha, new_seal_text)
+            self.assertEqual(trust.verify_problems(root=str(repo_dir), zdir=str(repo_dir / "zreflect"), receipt=rec), [])
+            self.assertEqual((repo_dir / "reflect-local" / "hook.py").read_text("utf-8"), "# custom hook\n")
 
-            # 2. 4 repos attempt downgrade v2 -> v1 -> must fail rc=2
-            for i in range(4):
-                repo_dir = root / f"fleet-upgrade-{i}"
-                r_down = subprocess.run([sys.executable, "zreflect/trust.py", "--upgrade", str(suite_v1)],
-                                        check=False, cwd=repo_dir, capture_output=True, text=True)
-                self.assertEqual(r_down.returncode, 2)
+        # 2. 4 repos tamper zreflect/doc.py without reseal -> fail closed even with a valid v2 receipt
+        for i in range(4):
+            repo_dir = root / f"fleet-tamper-core-{i}"
+            repo_name = f"org/core-{i}"
+            self._init_fleet_repo(repo_dir, suite_v1, repo_name, with_git=False)
+            doc_p = repo_dir / "zreflect" / "doc.py"
+            doc_p.write_text(doc_p.read_text("utf-8") + "\n# tampered\n", encoding="utf-8", newline="\n")
+            rec = self._approve_file_edit(repo_name, "zreflect/SEAL.json", seal_v1["tree_sha256"], seal_v2["tree_sha256"])
+            probs = trust.verify_problems(root=str(repo_dir), zdir=str(repo_dir / "zreflect"), receipt=rec)
+            self.assertNotEqual(probs, [])
 
-            # 3. 4 repos tamper reflect-local/hook.py -> blocked until approved by Approver v2
-            for i in range(4):
-                repo_dir = root / f"fleet-upgrade-{i}"
-                anc = trust.load_anchors(str(repo_dir))
-                anc["approver_pub"] = self.store.key_info()[0]
-                # Einfacht anchors every active policy JSON (secrets.json etc.) since suite_seq 19.
-                anc["policy_files"] = trust.policy_files_map(str(repo_dir))
-                trust.write_anchors(str(repo_dir), anc)
-                prev_sha = trust._sha256_norm_file(str(repo_dir / "reflect-local" / "hook.py"))
-                (repo_dir / "reflect-local" / "hook.py").write_text("# modified hook\n", encoding="utf-8", newline="\n")
-                new_sha = trust._sha256_norm_file(str(repo_dir / "reflect-local" / "hook.py"))
-                probs = trust.check_knobs_anchor(root=str(repo_dir), receipt={"receipts": []})
-                self.assertEqual([p.code for p in probs], ["approval.receipt_required"])
+        # 3. 4 repos tamper reflect-local/hook.py -> blocked until approved by Approver v2
+        for i in range(4):
+            repo_dir = root / f"fleet-tamper-local-{i}"
+            repo_name = f"org/local-{i}"
+            self._init_fleet_repo(repo_dir, suite_v1, repo_name, with_git=False)
+            prev_sha = trust._sha256_norm_file(str(repo_dir / "reflect-local" / "hook.py")) or ""
+            (repo_dir / "reflect-local" / "hook.py").write_text("# modified hook\n", encoding="utf-8", newline="\n")
+            new_sha = trust._sha256_norm_file(str(repo_dir / "reflect-local" / "hook.py")) or ""
+            probs = trust.check_knobs_anchor(root=str(repo_dir), receipt={"receipts": []})
+            self.assertEqual([p.code for p in probs], ["approval.receipt_required"])
+            rec = self._approve_file_edit(repo_name, "reflect-local/hook.py", prev_sha, new_sha)
+            self.assertEqual(trust.check_knobs_anchor(root=str(repo_dir), receipt=rec), [])
 
-                # Approve via Approver v2 and verify offline receipt passes
-                sub = _post_json(self.base_url + "/requests", {
-                    "repo": f"org/app-{i}", "action": "file.edit",
-                    "target_path": "reflect-local/hook.py",
-                    "prev_sha256": prev_sha, "target_sha256": new_sha,
-                })
-                dec = _post_json(
-                    self.base_url + "/api/decide",
-                    {"req_id": sub["id"], "mode": "single"},
-                    headers={"X-Approver-Pass": self.owner_pw},
-                )
-                ok_probs = trust.check_knobs_anchor(root=str(repo_dir), receipt=dec["receipt"])
-                self.assertEqual(ok_probs, [])
-
-    def test_v2_oidc_attestation_and_legacy_upgrade_compatibility(self) -> None:
-        import subprocess
-
+    def test_v2_oidc_attestation_and_key_rotation_compatibility(self) -> None:
         import trust  # type: ignore[import-not-found]
         import trust_core  # type: ignore[import-not-found]
 
         root = Path(self.tmp.name)
         suite_dir = root / "suite_latest"
-        seal_d = self._make_suite(suite_dir, seq=10)
-        bundle_raw = (suite_dir / "zreflect" / "SUITE.sig.jsonl").read_text("utf-8")
-        seal_sha = trust._sha256_norm_file(str(suite_dir / "zreflect" / "SEAL.json")) or ""
-        contract = trust_core.upstream_static_contract({})
+        seal_d = self._make_suite(suite_dir)
+        seal_raw = (suite_dir / "zreflect" / "SEAL.json").read_bytes()
+        seal_sha = hashlib.sha256(seal_raw).hexdigest()
+        repo = trust_core.DEFAULT_UPSTREAM_REPO
+        wf = trust_core.DEFAULT_UPSTREAM_WORKFLOW
+        ref = trust_core.DEFAULT_UPSTREAM_REF
+        good_entry = _fake_gh_entry(repo=repo, wf=wf, ref=ref, digest=seal_sha)
+
+        self.assertEqual(trust.verify_attest_problems(suite_dir, verify_attest_fn=lambda *_a: (True, [good_entry])), [])
+        # Mismatched workflow, self-hosted runner, wrong digest, missing attestation, and absent verifier fail closed
+        bad_wf = _fake_gh_entry(repo=repo, wf=f"{repo}/.github/workflows/other.yml", ref=ref, digest=seal_sha)
+        bad_runner = _fake_gh_entry(repo=repo, wf=wf, ref=ref, digest=seal_sha, runner="self-hosted")
+        bad_digest = _fake_gh_entry(repo=repo, wf=wf, ref=ref, digest="0" * 64)
         self.assertEqual(
-            trust_core.verify_suite_attestation(
-                seal_d, contract, bundle_data=bundle_raw,
-                verify_attest_fn=trust._offline_oidc_stub, seal_sha256=seal_sha,
-            ),
-            [],
+            [p.code for p in trust.verify_attest_problems(suite_dir, verify_attest_fn=lambda *_a: (True, [bad_wf]))],
+            ["approval.scope_mismatch"],
         )
-        # Mismatched workflow and missing bundle fail closed
-        bad_contract = (contract[0], f"{contract[0]}/.github/workflows/other.yml", contract[2])
-        self.assertNotEqual(
-            trust_core.verify_suite_attestation(
-                seal_d, bad_contract, bundle_data=bundle_raw,
-                verify_attest_fn=trust._offline_oidc_stub, seal_sha256=seal_sha,
-            ),
-            [],
+        self.assertEqual(
+            [p.code for p in trust.verify_attest_problems(suite_dir, verify_attest_fn=lambda *_a: (True, [bad_runner]))],
+            ["approval.scope_mismatch"],
         )
-        self.assertNotEqual(
-            trust_core.verify_suite_attestation(
-                seal_d, contract, bundle_data="",
-                verify_attest_fn=trust._offline_oidc_stub, seal_sha256=seal_sha,
-            ),
-            [],
+        self.assertEqual(
+            [p.code for p in trust.verify_attest_problems(suite_dir, verify_attest_fn=lambda *_a: (True, [bad_digest]))],
+            ["approval.hash_mismatch"],
+        )
+        self.assertEqual(
+            [p.code for p in trust.verify_attest_problems(suite_dir, verify_attest_fn=lambda *_a: (False, "attestation_missing"))],
+            ["approval.receipt_required"],
+        )
+        self.assertEqual(
+            [p.code for p in trust_core.verify_suite_attestation(seal_d, verify_attest_fn=None, seal_sha256=seal_sha)],
+            ["approval.crypto_unavailable"],
         )
 
-        # Normal approver receipts still carry TTL (~3600s) and key.rotate stays non-delegable
-        normal_sub = _post_json(self.base_url + "/requests", {
-            "repo": "org/compat", "action": "file.edit", "target_path": "knobs.json",
-            "prev_sha256": "NONE", "target_sha256": "f" * 64,
-        })
-        normal_dec = _post_json(
-            self.base_url + "/api/decide",
-            {"req_id": normal_sub["id"], "mode": "single"},
-            headers={"X-Approver-Pass": self.owner_pw},
-        )
-        n_pay = trust_core.receipt_body(normal_dec["receipt"])
+        # Normal approver receipts still carry TTL (~3600s)
+        normal_rec = self._approve_file_edit("org/compat", "knobs.json", "NONE", "f" * 64)
+        n_pay = trust_core.receipt_body(normal_rec)
         self.assertLessEqual(n_pay["expires_at"] - n_pay["issued_at"], 3700)
 
-        # Unlocked legacy v1 consumer lacking PRINCIPLES.md & containing doc_py_sha256 + custom_scripts + pre-push
-        pub = self.store.key_info()[0]
-        legacy_repo = root / "legacy-unlocked"
-        shutil.copytree(suite_dir, legacy_repo,
-                        ignore=shutil.ignore_patterns(trust.ATTEST_BUNDLE_NAME))
-        subprocess.run(["git", "init", "-q", str(legacy_repo)], check=True)
-        stale_pp = legacy_repo / ".git" / "hooks" / "pre-push"
-        stale_pp.write_text("#!/bin/sh\nexec python3 reflect-local/hook.py pre-push\n", encoding="utf-8")
-        subprocess.run([sys.executable, "zreflect/facts.py", "--init"], check=True, cwd=legacy_repo,
-                       capture_output=True, text=True)
-        (legacy_repo / "PRINCIPLES.md").unlink(missing_ok=True)
-        trust.write_anchors(str(legacy_repo), {
-            "schema": 1, "repo": "org/legacy-unlocked", "approver_pub": pub,
-            "revoked_ids": [], "suite_seq": 1, "suite_tree_sha256": "",
-            "knobs_sha256": trust._sha256_norm_file(str(legacy_repo / "knobs.json")) or "NONE",
-            "local_scripts": {},
-            "principles": {"principles_md_sha256": "stale"},
-            "questions": {},
+        # key.rotate stays non-delegable and owner-signed key.rotate receipt satisfies eval_anchors_diff
+        base_anc = {
+            "schema": 2, "repo": "org/compat", "approver_pub": self.store.key_info()[0],
+            "revoked_ids": [], "suite_tree_sha256": seal_d["tree_sha256"],
+            "knobs_sha256": "NONE", "local_scripts": {}, "policy_files": {}, "questions": {},
+        }
+        next_anc = {**base_anc, "approver_pub": "rotated-pub-placeholder"}
+        prev_k = trust_core.anchor_keys_digest(base_anc)
+        cur_k = trust_core.anchor_keys_digest(next_anc)
+        rot_sub = _post_json(self.base_url + "/requests", {
+            "repo": "org/compat", "action": "key.rotate", "target_path": "ANCHORS.json",
+            "prev_sha256": prev_k, "target_sha256": cur_k,
         })
-        with trust._MockGhPath(str(root)):
-            r_upg = subprocess.run([sys.executable, "zreflect/trust.py", "--upgrade", str(suite_dir)],
-                                   check=False, cwd=legacy_repo, capture_output=True, text=True)
-        self.assertEqual(r_upg.returncode, 0, r_upg.stderr + r_upg.stdout)
-        anc = trust.load_anchors(str(legacy_repo))
-        self.assertEqual(anc["schema"], 2)
-        self.assertNotIn("principles", anc)
-        self.assertFalse(stale_pp.exists())
-        self.assertEqual(trust.check_principles_repo(root=str(legacy_repo), receipt={"receipts": []}), [])
+        rot_dec = _post_json(
+            self.base_url + "/api/decide",
+            {"req_id": rot_sub["id"], "mode": "single"},
+            headers={"X-Approver-Pass": self.owner_pw},
+        )
+        self.assertEqual(
+            trust_core.eval_anchors_diff(
+                base_anc, next_anc, receipt=rot_dec["receipt"],
+                repo_name="org/compat", verify_sig_fn=trust.verify_signature,
+            ),
+            [],
+        )
+        delegated = crypto.sign_receipt(self.store.priv, {**trust_core.receipt_body(rot_dec["receipt"]), "delegation_id": "d-1"})
+        self.assertEqual(
+            [p.code for p in trust_core.eval_anchors_diff(
+                base_anc, next_anc, receipt=delegated,
+                repo_name="org/compat", verify_sig_fn=trust.verify_signature,
+            )],
+            ["approval.scope_mismatch"],
+        )
 
     def test_q43_hybrid_pq_signing_and_multi_algorithm_agility(self) -> None:
-        from unittest.mock import patch
+        import base64
 
         import trust  # type: ignore[import-not-found]
         import trust_core  # type: ignore[import-not-found]
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric import ec, ed448, mldsa, rsa, x25519
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, mldsa, rsa, x25519
 
         root = Path(self.tmp.name)
-        # 1. Multi-algorithm load_or_create_keypair + sign_receipt + trust.verify_signature
-        algs: list[tuple[str, object]] = [
-            ("ed448", ed448.Ed448PrivateKey.generate()),
-            ("ecdsa", ec.generate_private_key(ec.SECP256R1())),
-            ("mldsa65", mldsa.MLDSA65PrivateKey.generate()),
+        # 1. Multi-algorithm load_or_create_keypair + sign_receipt; Einfacht accepts Ed25519/ML-DSA-65 only since c4e1296
+        algs: list[tuple[str, object, bool]] = [
+            ("ed25519", ed25519.Ed25519PrivateKey.generate(), True),
+            ("mldsa65", mldsa.MLDSA65PrivateKey.generate(), True),
+            ("ed448", ed448.Ed448PrivateKey.generate(), False),
+            ("ecdsa", ec.generate_private_key(ec.SECP256R1()), False),
         ]
-        for name, priv in algs:
+        for name, priv, einfacht_supported in algs:
             sdir = root / f"alg-{name}"
             sdir.mkdir()
             (sdir / "signing_key.pem").write_bytes(
@@ -267,8 +326,18 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
             self.assertIn("BEGIN PUBLIC KEY", (sdir / "signing_pub.pem").read_text("ascii"))
             rec = crypto.sign_receipt(loaded_priv, {"id": f"rec-{name}", "k": "v", "sig": "stale", "pq_sig": "stale"})
             self.assertNotIn("pq_sig", rec)
-            ok, err = trust.verify_signature(trust_core.canonical_payload(rec), rec["sig"], pub_pem)
-            self.assertTrue(ok, (name, err))
+            payload = trust_core.canonical_payload(rec)
+            ok, err = trust.verify_signature(payload, rec["sig"], pub_pem)
+            if einfacht_supported:
+                self.assertTrue(ok, (name, err))
+            else:
+                self.assertEqual((ok, err), (False, "signature_invalid"))
+                sig_bytes = base64.b64decode(rec["sig"])
+                pub_obj = loaded_priv.public_key()
+                if isinstance(pub_obj, ec.EllipticCurvePublicKey):
+                    pub_obj.verify(sig_bytes, payload, ec.ECDSA(hashes.SHA256()))
+                else:
+                    pub_obj.verify(sig_bytes, payload)
 
         for bad_name, bad_priv in (
             ("rsa", rsa.generate_private_key(public_exponent=65537, key_size=2048)),
@@ -332,9 +401,9 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
                 "schema": 2, "repo": "org/hybrid",
                 "approver_pub": pk_info["public_key_pem"],
                 "pq_pub": pk_info["pq_public_key_pem"],
-                "revoked_ids": [], "suite_seq": 1,
+                "revoked_ids": [],
                 "knobs_sha256": "NONE",
-                "local_scripts": {}, "principles": {}, "questions": {},
+                "local_scripts": {}, "policy_files": {}, "questions": {},
             })
             sub = _post_json(h_url + "/requests", {
                 "repo": "org/hybrid", "action": "file.edit",
@@ -365,9 +434,9 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
             trust.write_anchors(str(repo_dir), {
                 "schema": 2, "repo": "org/hybrid",
                 "approver_pub": pk_info["public_key_pem"],
-                "revoked_ids": [], "suite_seq": 1,
+                "revoked_ids": [],
                 "knobs_sha256": "NONE",
-                "local_scripts": {}, "principles": {}, "questions": {},
+                "local_scripts": {}, "policy_files": {}, "questions": {},
             })
             self.assertEqual(trust.check_knobs_anchor(root=str(repo_dir), receipt=rec), [])
         finally:
@@ -376,16 +445,14 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
             h_store.close()
 
     def test_submit_cli_fallback_404_keeps_immutable_pending_rows(self) -> None:
-        import subprocess
-
         import trust  # type: ignore[import-not-found]
 
         root = Path(self.tmp.name)
         repo_dir = root / "reconcile-cli"
-        shutil.copytree(EINFACHT_ZREFLECT, repo_dir / "zreflect",
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        shutil.copy2(EINFACHT_ROOT / "ruff.toml", repo_dir / "ruff.toml")
-        (repo_dir / "knobs.json").write_text('{"REFLECT_PARALLEL": false}\n', encoding="utf-8", newline="\n")
+        _copy_suite_scaffold(repo_dir)
+        (repo_dir / "knobs.json").write_text(
+            '{"REFLECT_RUFF": "reflect-local/ruff.toml"}\n', encoding="utf-8", newline="\n"
+        )
         (repo_dir / "questions").mkdir()
         q1 = repo_dir / "questions" / "01-a.md"
         q2 = repo_dir / "questions" / "02-b.md"
@@ -430,17 +497,14 @@ class EinfachtFleetIntegrationTests(unittest.TestCase):
         self.assertEqual(len(pend3), 2)
 
     def test_auto_cli_waits_for_pending_zero_and_syncs_e2e(self) -> None:
-        import subprocess
-        import time
-
         import trust  # type: ignore[import-not-found]
 
         root = Path(self.tmp.name)
         repo_dir = root / "auto-cli"
-        shutil.copytree(EINFACHT_ZREFLECT, repo_dir / "zreflect",
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        shutil.copy2(EINFACHT_ROOT / "ruff.toml", repo_dir / "ruff.toml")
-        (repo_dir / "knobs.json").write_text('{"REFLECT_PARALLEL": false}\n', encoding="utf-8", newline="\n")
+        _copy_suite_scaffold(repo_dir)
+        (repo_dir / "knobs.json").write_text(
+            '{"REFLECT_RUFF": "reflect-local/ruff.toml"}\n', encoding="utf-8", newline="\n"
+        )
         (repo_dir / "questions").mkdir()
         q1 = repo_dir / "questions" / "01-a.md"
         q2 = repo_dir / "questions" / "02-b.md"
